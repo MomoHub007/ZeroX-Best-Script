@@ -4290,6 +4290,67 @@ do
         return true
     end
 
+    -- ครึ่งความกว้างของเส้นทางตามแนว normal (stud)
+    local function pathHalfWidth(sample, normal, ray)
+        if not ray then
+            return 0
+        end
+
+        local hit = workspace:Raycast(
+            sample + Vector3.new(0, 4, 0),
+            Vector3.new(0, -12, 0),
+            ray
+        )
+
+        if not hit or not hit.Instance:IsA("BasePart") then
+            return 0
+        end
+
+        local cf = hit.Instance.CFrame
+        local size = hit.Instance.Size
+
+        return math.abs(normal:Dot(cf.RightVector)) * size.X / 2
+            + math.abs(normal:Dot(cf.UpVector)) * size.Y / 2
+            + math.abs(normal:Dot(cf.LookVector)) * size.Z / 2
+    end
+
+    -- ระยะห่างจากเส้นทาง = ขอบเส้นทางจริง + ขอบยูนิต + กันชน
+    local function pathClearance(sample, normal, info, ray)
+        local half = math.abs(normal.X) * info.size.X / 2
+            + math.abs(normal.Z) * info.size.Z / 2
+
+        return pathHalfWidth(sample, normal, ray) + half + 0.6
+    end
+
+    -- ใช้กฎวางยูนิตของเกมเองเป็นตัวตัดสิน (เซิร์ฟเวอร์ใช้กฎเดียวกัน)
+    local function placementAllowed(
+        root, config, records, definition, name, pivot, modules
+    )
+        local placement = type(modules) == "table"
+            and modules.TowerPlacement
+
+        if type(placement) ~= "table"
+            or type(placement.CanPlaceOnMap) ~= "function"
+            or type(placement.CanPlaceAt) ~= "function" then
+            -- ไม่มีโมดูลตรวจของเกม: ให้การตรวจเดิมเป็นตัวตัดสิน
+            return true
+        end
+
+        local okMap, onMap = pcall(
+            placement.CanPlaceOnMap, root, definition, pivot
+        )
+
+        if not okMap or onMap ~= true then
+            return false
+        end
+
+        local okAt, at = pcall(
+            placement.CanPlaceAt, config.Towers, records, name, pivot, nil
+        )
+
+        return okAt and at == true
+    end
+
     local function farmBase(definition)
         local tiers = type(definition) == "table"
             and definition.Upgrades
@@ -4572,6 +4633,7 @@ do
                                             kind = "Place",
                                             name = name,
                                             unitId = unitId,
+                                            definition = definition,
                                             price = price,
                                             info = info,
                                             position = point,
@@ -4625,6 +4687,9 @@ do
 
                 if placementSpaceClear(
                     pivot, action.info, overlap, models
+                ) and placementAllowed(
+                    root, config, records, action.definition,
+                    action.name, pivot, modules
                 ) then
                     action.pivot = pivot
                     return action
@@ -4762,6 +4827,15 @@ do
             return (endAt - startAt) * math.sqrt(lengthSquared)
         end
 
+        local paths = root:FindFirstChild("Paths")
+        local pathRay
+
+        if paths then
+            pathRay = RaycastParams.new()
+            pathRay.FilterType = Enum.RaycastFilterType.Include
+            pathRay.FilterDescendantsInstances = { paths }
+        end
+
         local proposals = {}
         local seen = {}
 
@@ -4789,8 +4863,9 @@ do
                 local info = geometry(name, definition)
 
                 if info then
-                    local offset =
-                        math.sqrt(info.size.X ^ 2 + info.size.Z ^ 2) / 2 + 1
+                    local minOffset = math.sqrt(
+                        info.size.X ^ 2 + info.size.Z ^ 2
+                    ) / 2 + 1
 
                     for index = 2, #samples - 1, 3 do
                         local direction = samples[index + 1]
@@ -4801,6 +4876,14 @@ do
 
                         if normal.Magnitude > 0 then
                             normal = normal.Unit
+
+                            -- ระยะต้องพ้นขอบเส้นทางจริง ไม่ใช่แค่ขอบยูนิต
+                            local offset = math.max(
+                                minOffset,
+                                pathClearance(
+                                    samples[index], normal, info, pathRay
+                                )
+                            )
 
                             for _, side in ipairs({ -1, 1 }) do
                                 local position = samples[index]
@@ -4854,9 +4937,13 @@ do
                                             kind = "Place",
                                             name = name,
                                             unitId = unitId,
+                                            definition = definition,
                                             price = price,
                                             info = info,
-                                            position = position,
+                                            origin = samples[index],
+                                            normal = normal,
+                                            side = side,
+                                            offset = offset,
                                             key = key,
                                             score = score
                                                 / math.max(totalCost, 1),
@@ -4883,15 +4970,24 @@ do
         overlap.FilterType = Enum.RaycastFilterType.Include
         overlap.FilterDescendantsInstances = { models }
 
-        -- จำกัดจำนวนตรวจพื้นที่ต่อรอบ
+        -- จำกัดจำนวนตรวจพื้นที่ต่อรอบ และไล่ระยะออกไปจนเจอจุดที่เกมยอมรับ
         for index = 1, math.min(#proposals, 8) do
             local action = proposals[index]
-            local localPoint = surface.CFrame:PointToObjectSpace(
-                action.position
-            )
+            local offset = action.offset
+            local pivot
 
-            if math.abs(localPoint.X) <= surface.Size.X / 2
-                and math.abs(localPoint.Z) <= surface.Size.Z / 2 then
+            for _ = 1, 4 do
+                local position = action.origin
+                    + action.normal * offset * action.side
+                local localPoint = surface.CFrame:PointToObjectSpace(
+                    position
+                )
+
+                if math.abs(localPoint.X) > surface.Size.X / 2
+                    or math.abs(localPoint.Z) > surface.Size.Z / 2 then
+                    break
+                end
+
                 local length = surface.Size.Magnitude
                     + action.info.size.Magnitude
 
@@ -4908,17 +5004,27 @@ do
                 )
 
                 if hit and hit.Instance == surface then
-                    local pivot = CFrame.new(
+                    local candidate = CFrame.new(
                         hit.Position + Vector3.new(0, action.info.offset, 0)
                     )
 
                     if placementSpaceClear(
-                        pivot, action.info, overlap, models
+                        candidate, action.info, overlap, models
+                    ) and placementAllowed(
+                        root, config, records, action.definition,
+                        action.name, candidate, modules
                     ) then
-                        action.pivot = pivot
-                        return action
+                        pivot = candidate
+                        break
                     end
                 end
+
+                offset += 1.5
+            end
+
+            if pivot then
+                action.pivot = pivot
+                return action
             end
 
             -- พักตำแหน่งที่ใช้ไม่ได้ เพื่อเปิดโอกาสตรวจจุดอื่น
