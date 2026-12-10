@@ -1,0 +1,4385 @@
+if not game:IsLoaded() then
+    repeat
+        game.Loaded:Wait()
+    until game:IsLoaded()
+end
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env.APL_Kaitun) == "table" and type(env.APL_Kaitun.Stop) == "function" then
+	pcall(env.APL_Kaitun.Stop)
+end
+
+--------------------------------------------------------------------------------
+-- 1. Services & Game Modules (Cached Once)
+--------------------------------------------------------------------------------
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local MarketplaceService = game:GetService("MarketplaceService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+local SharedFolder = ReplicatedStorage:WaitForChild("Shared", 15)
+local ClientFolder = ReplicatedStorage:WaitForChild("Client", 15)
+if not SharedFolder or not ClientFolder then
+	warn("[APL_Kaitun] Missing ReplicatedStorage.Shared or Client — aborting.")
+	return
+end
+
+local Net = require(SharedFolder:WaitForChild("Net"))
+local Defs = require(SharedFolder:WaitForChild("Defs"))
+local Balance = require(SharedFolder:WaitForChild("Balance"))
+local Story = require(SharedFolder:WaitForChild("Story"))
+local Meta = require(SharedFolder:WaitForChild("Meta"))
+local Equip = require(SharedFolder:WaitForChild("Equip"))
+local Crests = require(SharedFolder:WaitForChild("Crests"))
+local Raid = require(SharedFolder:WaitForChild("Raid"))
+local Pets = require(SharedFolder:WaitForChild("Pets"))
+
+local GameUI = require(ClientFolder:WaitForChild("UI"))
+local BannerUI = require(ClientFolder:WaitForChild("BannerUI"))
+local TutorialUI = require(ClientFolder:WaitForChild("TutorialUI"))
+local GameClock = require(ClientFolder:WaitForChild("Clock"))
+local GameFX = require(ClientFolder:WaitForChild("FX"))
+local GameMoves = require(ClientFolder:WaitForChild("Moves"))
+local GameItemFX = require(ClientFolder:WaitForChild("ItemFX"))
+local okAssets, GameAssets = pcall(function()
+	return require(ClientFolder:WaitForChild("Assets"))
+end)
+if not okAssets then
+	GameAssets = nil
+end
+local okUIKit, GameUIKit = pcall(function()
+	return require(ClientFolder:WaitForChild("UIKit"))
+end)
+if not okUIKit then
+	GameUIKit = nil
+end
+
+--------------------------------------------------------------------------------
+-- 2. Config & Persistence
+--------------------------------------------------------------------------------
+local CONFIG_FILE = "APL_Kaitun_Config.json"
+
+local DefaultConfig = {
+	Runtime = {
+		tickInterval = 0.5,
+		remoteCooldown = 0.25,
+		claimInterval = 25,
+		maxConsecutiveFailures = 8,
+		battleStallTimeout = 90,
+		debug = false,
+	},
+	Settings = {
+		autoSpecial = true,
+		maxSpeed = true,
+		storyAuto = true,
+		lowFx = true,
+		autoCloseRewards = true,
+	},
+	GamePass = {
+		unlockAll = true,
+	},
+	Tutorial = {
+		enabled = true,
+	},
+	Claim = {
+		enabled = true,
+	},
+	MetaTeam = {
+		enabled = true,
+		-- "roles" = 4-role squad (Damage, Tank, Healer, Support)
+		-- "best_power" = top 4 highest-scoring units regardless of role
+		mode = "roles",
+		-- Gear-farm squad pinned: Tempest Slime, Masked Flame Swordswoman, Braided Captain, Water Goddess
+		-- Any unit not owned yet is automatically filled by the strongest owned Damage unit until rolled
+		forceUnits = { "tempest", "flamemask", "braid", "watergod" },
+		teamSwapCooldown = 3.0,
+		-- Squad composition: 2 Damage, 1 Healer, 1 Support (Beebom Best Overall Team layout)
+		slots = { "damage", "damage", "healer", "support" },
+		-- Priority lists aligned to ProGameGuides Anime Pixel Legends Tier List (S -> A -> B)
+		-- Verified 1-to-1 against Shared.Defs.Chars (PlaceVersion 802)
+		priority = {
+			damage = {
+				-- S-Tier (ProGameGuides)
+				"soulking",   -- Soul King (Divine — #1 overall)
+				"lioness",    -- Crimson Lioness
+				"herox",      -- Number One Hero
+				"moonfang",   -- Final Moon Fang
+				"despair",    -- Absolute Despair
+				"ashknight",  -- Ashen Knight Commander / Knight of the Severed Universe
+				"firefoot",   -- Devil's Footprints / All-Creation Devil
+				"flamemask",  -- Masked Flame Swordswoman / Conqueror of Flames
+				"sorcerer",   -- Sorcerer King / Overlord of Death
+				"tempest",    -- Tempest Slime / Demon Lord of the Tempest
+				-- A-Tier (ProGameGuides)
+				"antimagic", -- Hero Hunter / Cosmic Fear Monster
+				"witch",      -- Crimson Witch / Archmage of Ruin
+				"herohunter",  -- Anti-Magic Swordsman / Devil Union
+				"swordsman",  -- Black Swordsman / Beast of Darkness
+				"pride",      -- Lion of Pride / The One
+				"spiky",      -- Spiky Martial Artist / Golden Warrior
+				"gunner",     -- Red Gunslinger / Winged Gunslinger
+				"elias",      -- Thorn Mage / Child of Thorns
+				-- B-Tier (Early/Mid-Game)
+				"shadow",     -- Shadow Hunter
+				"bald",       -- Bald Hero
+				"limitless",  -- Blindfold Sorcerer
+				"avenger",    -- Lightning Avenger
+				"fox",        -- Orange Ninja
+				"rubber",     -- Rubber Pirate
+				"valkyrie",   -- True Vampire
+				"tide",       -- Tide Witch / Dragon Tide Witch
+			},
+			healer = {
+				-- S-Tier Rarity 3 (Verified Shared.Defs + Shared.Passives)
+				"golden",    -- Golden Gangstar / Requiem Gangstar (R3: Revive ally at 30% HP + 28% Heal)
+				"goddess",   -- Silver Princess / Goddess of Light (R3: Cleanse +15% Heal + 30% Heal)
+				"rejector",  -- Hairpin Healer / Rejection Princess (R3: 12% Team Shield + 30% Heal)
+				"braid",     -- Braided Captain / Bankai Captain (R3: +25% Heal + Regen + 25% Heal)
+				-- S-Tier Rarity 2 (ProGameGuides utility picks)
+				"surgeon",   -- Surgeon Pirate / Room Surgeon (R2: Cleanse on Special + 22% Heal)
+				"cleaver",   -- Cleaver Doctor / No-Death Doctor (R2: Emergency 30% Heal below 25% HP + 25% Heal)
+				"skydragon", -- Sky Dragon Slayer / Dragon Force Slayer (R2: Team Haste +25% + 22% Heal)
+				-- A/B-Tier
+				"diamond",   -- Diamond Pompadour / Crazy Diamond (R2)
+				"blossom",   -- Flower Mage / Flower Princess Mage
+				"bamboo",    -- Bamboo Demon Girl / Blood Blossom Demon
+				"reindeer",  -- Reindeer Doctor / Monster Point Doctor
+				"sealer",    -- Seal Mage
+				"cherry",    -- Cherry Blossom Medic
+			},
+			support = {
+				-- S-Tier Rarity 4 Mythic (Verified Shared.Defs + Shared.Passives)
+				"hawk",      -- White Hawk / Wing of Darkness (R4: +10% ATK Aura, +30% Haste & +25% Might on Sp, 30% Armor Break + Stun)
+				-- S-Tier Rarity 3 Legendary
+				"scientist", -- Stone World Scientist / Chief of the Kingdom of Science (R3: +30% Might, +20% Haste, 25% Armor Break & Weaken, Stun)
+				"watergod",  -- Water Goddess / Goddess of the Sacred Flood (R3: 40% Slow, 25% Weaken, +30% Guard, +15% Might, Cleanse)
+				"chise",     -- Sleigh Beggy / Dragon's Curse (R3: 10% Team Shield, 25% Weaken, 15% Heal, +25% Haste)
+			},
+			tank = {
+				-- S-Tier (ProGameGuides)
+				"knight",      -- Phantom Knight / Thousand Blades Knight
+				"overseer",    -- Pure-White Devil / Guardian Overseer
+				-- A-Tier / Viable
+				"paladin",     -- Crusader Knight / Unbreakable Crusader
+				"sand",        -- Sand Ninja / Sand Spirit Guardian
+				"shieldhero",  -- Shield Hero / Wrath Shield Hero
+				"dragonsaint", -- Dragon Saint
+				"warlord",     -- Ghost Warlord / Six Paths Warlord
+			},
+		},
+	},
+	Roll = {
+		enabled = true,
+		rollImmediateOnWanted = true,
+		checkStandardFeatured = true,
+		alsoRollWhenMissingRole = false,
+		-- Strictly finish all 4 main forceUnits to +5 FIRST (save gems when not on banner) before rolling other S-Tier meta units
+		finishForceUnitsFirst = true,
+		-- Keep rolling any S-Tier unit on live/featured banner until owned[unitId] reaches +5
+		targetPlus = 5,
+		rollInterval = 0.12,
+		reserveGems = 0,
+		rollCount = 50,
+		singleRollCost = 50,
+		tenRollCost = 500,
+		fiftyRollCost = 2500,
+		-- STRICTLY S-Tier units of each role (Damage, Healer, Support, Tank)
+		wantedUnits = {
+			-- S-Tier Damage
+			soulking = true,
+			lioness = true,
+			herox = true,
+			moonfang = true,
+			despair = true,
+			ashknight = true,
+			firefoot = true,
+			flamemask = true,
+			sorcerer = true,
+			tempest = true,
+			-- S-Tier Healer
+			golden = true,
+			goddess = true,
+			rejector = true,
+			surgeon = true,
+			cleaver = true,
+			skydragon = true,
+			-- S-Tier Support
+			hawk = true,
+			scientist = true,
+			watergod = true,
+			chise = true,
+			-- S-Tier Tank
+			knight = true,
+			overseer = true,
+		},
+	},
+	PowerUp = {
+		enabled = true,
+		autoDupes = true,
+		autoScrolls = true,
+		autoEvolve = true,
+	},
+	AwakenFarm = {
+		enabled = true,
+		-- Auto-craft Awakening Medals with Ore via Evolve("craftmedal") when Ore >= Defs.MedalCraftCost(charKey)
+		autoCraftMedal = true,
+		-- Keep false so Raid stays strictly on Gun Devil (raid_gun) and never switches to other Raid bosses
+		autoFarmMedalBoss = false,
+		medalRaidDiffId = 1,
+	},
+	Gear = {
+		enabled = true,
+		autoEquipBest = true,
+		borrowFromBench = true,
+		strictRoleMatch = true,
+		autoUpgradeEquipped = true,
+		autoLimitBreak = true,
+		autoLockAtMax = true,
+		autoSalvage = true,
+		-- Sync in-game Auto-Sell so Legendary & Mythic keep ALL roll tiers (S, A, B, C, D) for Limit Break fodder
+		syncGameAutoKeep = true,
+		-- Legendary+ (r >= 4: Legendary, Mythic, Limited, Secret, Divine): keep ALL types up to 3x +10 per type, salvage only excess after 3x +10
+		-- Common/Rare/Epic (r < 4): auto-salvage; Destructoid tierBonus still prioritizes which gear gets equipped on the team
+		minKeepRarity = 4,
+		alwaysKeepMinRarity = 4,
+		minKeepTierBonus = 18000,
+		targetPerType = 3,
+		targetPlusLevel = 10,
+		minReserveGems = 0,
+		maxGearLevel = 5,
+		failureCooldown = 30,
+		-- Explicit role mapping for Destructoid S/A/B-Tier gear (verified from Shared.Equip.Defs stats & abilities)
+		-- "damage" -> Damage units | "support" -> Healer & Support units | "tank" -> Tank units
+		roleOverride = {
+			-- Damage (DPS)
+			eq_rd_maw = "damage",
+			eq_ew_scythe = "damage",
+			eq_s2_bat = "damage",
+			eq_tw_scythe = "damage",
+			eq_ef_fang = "damage",
+			eq_ed_flail = "damage",
+			eq_el_lance = "damage",
+			eq_n2_scythe = "damage",
+			eq_en_fan = "damage",
+			eq_c2_staff = "damage",
+			eq_gb_hand = "damage",
+			eq_wb_breaker = "damage",
+			eq_sk_gauntlet = "damage",
+			eq_v2_katana = "damage",
+			eq_gl_staff = "damage",
+			eq_sk_sword = "damage",
+			eq_tw_bow = "damage",
+			-- Support / Healer
+			eq_vd_eclipse = "support",
+			eq_vd_staff = "support",
+			eq_vd_crown = "support",
+			eq_rd_heart = "support",
+			eq_sl_crown = "support",
+			eq_sb_robe = "support",
+			eq_s2_hat = "support",
+			eq_ff_core = "support",
+			-- Tank
+			eq_wb_carapace = "tank",
+			eq_sk_bulwark = "tank",
+		},
+		-- Gear Tier List bonuses aligned to Destructoid (verified 1-to-1 against Shared.Equip.Defs)
+		-- S-Tier = 30000, A-Tier = 18000, B-Tier = 8000
+		tierBonus = {
+			-- S-Tier (Destructoid Tier 1 / Meta)
+			eq_rd_maw = 30000,      -- Gun Devil's Maw
+			eq_ew_scythe = 30000,   -- Beast's End Scythe
+			eq_s2_bat = 30000,      -- Blazing Bat
+			eq_tw_scythe = 30000,   -- Fused Devil Scythe
+			eq_ef_fang = 30000,     -- Hellfire Fang
+			eq_ed_flail = 30000,    -- Judgment Flail
+			eq_wb_carapace = 30000, -- Abyssal Carapace
+			eq_vd_eclipse = 30000,  -- Crown of the Black Eclipse
+			eq_vd_staff = 30000,    -- Eclipse Scepter
+			eq_el_lance = 30000,    -- Lance of the First
+			eq_n2_scythe = 30000,   -- Mad Clown Scythe
+			eq_en_fan = 30000,      -- Thousand-Hand Fan
+			eq_c2_staff = 30000,    -- Three-Section Staff
+			eq_sk_bulwark = 30000,  -- Undying Rose Bulwark
+			-- A-Tier
+			eq_vd_crown = 18000,    -- Crown of the Void
+			eq_wb_breaker = 18000,  -- Devilbreaker
+			eq_sb_robe = 18000,     -- Dragon Emperor Robe
+			eq_gb_hand = 18000,     -- Event Horizon
+			eq_rd_heart = 18000,    -- Gun Devil Heart
+			eq_sl_crown = 18000,    -- High Shaman Crown
+			eq_sk_gauntlet = 18000, -- Skeleton Knight Gauntlet
+			eq_v2_katana = 18000,   -- Slime Lord's Katana
+			eq_gl_staff = 18000,    -- Staff of Seven Jewels
+			-- B-Tier
+			eq_ff_core = 8000,      -- Adolla Insect Core
+			eq_sk_sword = 8000,     -- Behelit Sword
+			eq_tw_bow = 8000,       -- Frostfire Bow
+			eq_s2_hat = 8000,       -- Witch's Hat
+		},
+	},
+	Crest = {
+		enabled = true,
+		-- Only roll Crests on S-Tier units (Config.Roll.wantedUnits / Secret / Divine) so tokens aren't wasted on starter units
+		onlySTierUnits = true,
+		-- Crests.Rarities: 1=Common, 2=Epic, 3=Legendary, 4=Mythic, 5=Secret
+		minRarity = 3,
+		maxRollsPerTick = 3,
+	},
+	Pet = {
+		enabled = true,
+		autoHatch = true,
+		autoFuse = true,
+		autoEquipBest = true,
+		autoLockS5 = true,
+		-- Sell duplicate copies once that pet species already has a Grade "S" 5-star copy
+		autoSellDupesAfterS5 = true,
+		failureCooldown = 20,
+		-- ProGameGuides Pets Tier List (verified 1-to-1 against Shared.Pets.Defs)
+		tierScore = {
+			-- S-Tier
+			pet_bj_ten = 520000,   -- Ten-Tails (Secret)
+			pet_dragon = 500000,   -- Wish Dragon (Divine)
+			-- A-Tier
+			pet_queen = 360000,    -- Cursed Queen (Secret)
+			pet_wheel = 350000,    -- Wheel Guardian (Mythic)
+			pet_bj_horse = 340000, -- Five-Tail Horse (Mythic)
+			-- B-Tier
+			pet_bj_fox = 220000,   -- Nine-Tail Chakra Fox
+			pet_bj_cat = 210000,   -- Two-Tail Cat
+			pet_bj_ox = 200000,    -- Eight-Tail Ox
+			pet_bj_ape = 190000,   -- Four-Tail Ape
+			pet_monkey = 180000,   -- Monkey King
+		},
+	},
+	Story = {
+		enabled = true,
+		-- 1=Normal, 2=Hard, 3=Nightmare, 4=Abyss
+		maxDiff = 4,
+		autoPush = true,
+	},
+	Raid = {
+		enabled = true,
+		-- Gun Devil Raid endgame default + Adaptive Difficulty (1=NORMAL 20k, 2=NIGHTMARE 69k, 3=ABYSS 135k)
+		bossKey = "raid_gun",
+		maxDiff = 3,
+		adaptiveDifficulty = true,
+		powerSafetyRatio = 0.95,
+		lossesToStepDown = 1,
+		winsToStepUp = 5,
+		-- After stepping down, never step back up until team power increases by at least +10%
+		stepUpPowerGrowth = 1.10,
+		-- Auto-progress gear from Tier A -> Tier S across soloable Raid bosses & Story before Gun Devil endgame
+		gearProgression = true,
+		raidAuto = true,
+		retryCooldown = 10,
+	},
+	HUD = {
+		enabled = true,
+		blackout = false,
+		updateInterval = 0.5,
+	},
+	Performance = {
+		enabled = true,
+		-- Boosts Client.Clock.k so all client timers/tweens/transitions finish ~10x faster
+		clientSpeedScale = 10,
+		-- Disables Moves/Special/ItemFX/FX particles/screen shake & CutLayer cut-ins
+		disableAnimations = true,
+		-- Turns on built-in AutoSkip for summon animations
+		skipSummonAnim = true,
+		-- Lock client FPS cap via setfpscap (0 or nil = disabled)
+		lockFps = 20,
+	},
+}
+
+local function deepCopy(tbl: any): any
+	if type(tbl) ~= "table" then
+		return tbl
+	end
+	local copy = {}
+	for k, v in pairs(tbl) do
+		copy[k] = deepCopy(v)
+	end
+	return copy
+end
+
+local function isArrayTable(t: { [any]: any }): boolean
+	local count = 0
+	for k in pairs(t) do
+		count += 1
+		if type(k) ~= "number" then
+			return false
+		end
+	end
+	return count == #t
+end
+
+local function mergeTable(base: { [any]: any }, override: { [any]: any })
+	for k, v in pairs(override) do
+		if type(v) == "table" and type(base[k]) == "table" then
+			if isArrayTable(base[k]) and isArrayTable(v) then
+				base[k] = deepCopy(v)
+			else
+				mergeTable(base[k], v)
+			end
+		else
+			base[k] = v
+		end
+	end
+end
+
+local Config = deepCopy(DefaultConfig)
+
+local function loadConfig()
+	if type(isfile) == "function" and type(readfile) == "function" then
+		local okExists, exists = pcall(isfile, CONFIG_FILE)
+		if okExists and exists then
+			local okRead, raw = pcall(readfile, CONFIG_FILE)
+			if okRead and type(raw) == "string" and #raw > 0 then
+				local okDec, parsed = pcall(HttpService.JSONDecode, HttpService, raw)
+				if okDec and type(parsed) == "table" then
+					mergeTable(Config, parsed)
+				end
+			end
+		end
+	end
+	-- External loader overrides (Discord / customer snippet placed before loadstring)
+	if type(env.Config) == "table" then
+		mergeTable(Config, env.Config)
+	end
+	if type(env.APL_Config) == "table" then
+		mergeTable(Config, env.APL_Config)
+	end
+end
+
+local function saveConfig()
+	if type(writefile) == "function" then
+		local okEnc, raw = pcall(HttpService.JSONEncode, HttpService, Config)
+		if okEnc and type(raw) == "string" then
+			pcall(writefile, CONFIG_FILE, raw)
+		end
+	end
+end
+
+loadConfig()
+
+--------------------------------------------------------------------------------
+-- 3. Logger & Maid
+--------------------------------------------------------------------------------
+local function logDebug(msg: string)
+	if Config.Runtime.debug then
+		print("[APL_Kaitun] " .. msg)
+	end
+end
+
+local function logWarn(msg: string)
+	warn("[APL_Kaitun] " .. msg)
+end
+
+type MaidTask = RBXScriptConnection | Instance | thread | (() -> ())
+local Maid = {}
+Maid.__index = Maid
+
+function Maid.new()
+	return setmetatable({ _items = {} :: { MaidTask } }, Maid)
+end
+
+function Maid:Give(item: MaidTask): MaidTask
+	table.insert(self._items, item)
+	return item
+end
+
+function Maid:Clean()
+	local items = self._items
+	self._items = {}
+	for _, item in ipairs(items) do
+		local kind = typeof(item)
+		if kind == "RBXScriptConnection" then
+			(item :: RBXScriptConnection):Disconnect()
+		elseif kind == "Instance" then
+			(item :: Instance):Destroy()
+		elseif kind == "thread" then
+			if item ~= coroutine.running() then
+				pcall(task.cancel, item :: thread)
+			end
+		elseif kind == "function" then
+			pcall(item :: () -> ())
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- 4. GameBridge (Safe Remote Wrapper + Rate Limiting)
+--------------------------------------------------------------------------------
+local GameBridge = {}
+local lastRemoteCall: { [string]: number } = {}
+local remoteCacheFunc: { [string]: RemoteFunction } = {}
+local remoteCacheEvent: { [string]: RemoteEvent } = {}
+
+local function getFunc(name: string): RemoteFunction?
+	if remoteCacheFunc[name] then
+		return remoteCacheFunc[name]
+	end
+	local ok, rf = pcall(Net.Func, name)
+	if ok and rf then
+		remoteCacheFunc[name] = rf
+		return rf
+	end
+	return nil
+end
+
+local function getEvent(name: string): RemoteEvent?
+	if remoteCacheEvent[name] then
+		return remoteCacheEvent[name]
+	end
+	local ok, re = pcall(Net.Event, name)
+	if ok and re then
+		remoteCacheEvent[name] = re
+		return re
+	end
+	return nil
+end
+
+function GameBridge.Invoke(name: string, ...: any): (boolean, any)
+	local now = os.clock()
+	local last = lastRemoteCall[name] or 0
+	local cd = Config.Runtime.remoteCooldown
+	if now - last < cd then
+		task.wait(cd - (now - last))
+	end
+	lastRemoteCall[name] = os.clock()
+
+	local rf = getFunc(name)
+	if not rf then
+		logWarn("RemoteFunction not found: " .. name)
+		return false, "missing_remote"
+	end
+
+	local args = table.pack(...)
+	local ok, res = pcall(function()
+		return rf:InvokeServer(table.unpack(args, 1, args.n))
+	end)
+	if not ok then
+		logWarn(("Invoke %s failed: %s"):format(name, tostring(res)))
+		return false, res
+	end
+	return true, res
+end
+
+function GameBridge.Fire(name: string, ...: any): boolean
+	local re = getEvent(name)
+	if not re then
+		logWarn("RemoteEvent not found: " .. name)
+		return false
+	end
+	local args = table.pack(...)
+	local ok, err = pcall(function()
+		re:FireServer(table.unpack(args, 1, args.n))
+	end)
+	if not ok then
+		logWarn(("Fire %s failed: %s"):format(name, tostring(err)))
+		return false
+	end
+	return true
+end
+
+--------------------------------------------------------------------------------
+-- 4.5. GamePass Unlocker (Client-Side Unlock All Immediately)
+--------------------------------------------------------------------------------
+local GamePassUnlocker = {}
+local FALLBACK_PASSES = {
+	{ key = "vip", name = "VIP", id = 2075926651 },
+	{ key = "speed", name = "3x SPEED", id = 2075380687 },
+	{ key = "bag", name = "BIGGER BAG", id = 2075980738 },
+	{ key = "petbag", name = "MORE PET STORAGE", id = 2075542770 },
+	{ key = "autoskip", name = "SKIP SUMMON ANIMATION", id = 2074504677 },
+	{ key = "drops", name = "2x DROPS", id = 2094393419 },
+	{ key = "instantcrest", name = "INSTANT CREST ROLL", id = 2100116130 },
+}
+
+function GamePassUnlocker.Apply()
+	if not Config.GamePass.unlockAll then
+		return 0
+	end
+
+	env._UnlockedPasses = type(env._UnlockedPasses) == "table" and env._UnlockedPasses or {}
+	local idToKey: { [number]: string } = type(env._PassIdToKey) == "table" and env._PassIdToKey or {}
+	env._PassIdToKey = idToKey
+
+	local sourcePasses = (type(Defs) == "table" and type(Defs.GamePasses) == "table" and #Defs.GamePasses > 0) and Defs.GamePasses or FALLBACK_PASSES
+	local count = 0
+	for _, p in ipairs(sourcePasses) do
+		if type(p) == "table" and type(p.key) == "string" then
+			env._UnlockedPasses[p.key] = true
+			count += 1
+			if type(p.id) == "number" and p.id ~= 0 then
+				idToKey[p.id] = p.key
+			end
+		end
+	end
+
+	if type(Defs) == "table" and type(Defs.HasPass) == "function" then
+		if not env._OrigHasPass then
+			env._OrigHasPass = Defs.HasPass
+		end
+		local origHasPass = env._OrigHasPass
+		Defs.HasPass = function(self: any, key: string): boolean
+			if Config.GamePass.unlockAll and env._UnlockedPasses[key] then
+				return true
+			end
+			return origHasPass(self, key)
+		end
+	end
+
+	if type(hookfunction) == "function" and not env._OrigUserOwnsGP then
+		pcall(function()
+			local origUserOwnsGP: any
+			origUserOwnsGP = hookfunction(MarketplaceService.UserOwnsGamePassAsync, function(self: any, userId: any, passId: number)
+				local key = idToKey[passId]
+				if Config.GamePass.unlockAll and key and env._UnlockedPasses[key] then
+					return true
+				end
+				return origUserOwnsGP(self, userId, passId)
+			end)
+			env._OrigUserOwnsGP = origUserOwnsGP
+		end)
+	end
+
+	logDebug(("Unlocked %d GamePasses (client-side)."):format(count))
+	return count
+end
+
+--------------------------------------------------------------------------------
+-- 4.6. Speed Boost & Animation Stripper (Client-Side, Cleanly Reversible)
+--------------------------------------------------------------------------------
+local SpeedAndNoAnim = {}
+local FX_NOOP_KEYS = {
+	"Beam",
+	"Bits",
+	"Flash",
+	"Fly",
+	"Px",
+	"PxAnim",
+	"Ring",
+	"Shake",
+	"Tint",
+	"Dim",
+	"Text",
+	"HD",
+	"Blend",
+	"Frames",
+	"Steps",
+}
+
+local function setCutLayerVisible(visible: boolean)
+	local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	local cut = rb and rb:FindFirstChild("CutLayer")
+	if cut and cut:IsA("GuiObject") then
+		cut.Visible = visible
+	end
+end
+
+function SpeedAndNoAnim.Apply()
+	if not Config.Performance.enabled then
+		return
+	end
+
+	-- 1. Boost Client.Clock speed multiplier and keep it locked across server speed updates
+	local scale = math.max(1, tonumber(Config.Performance.clientSpeedScale) or 10)
+	env._APL_SpeedScale = scale
+	if type(GameClock) == "table" and type(GameClock.set) == "function" then
+		if not env._OrigClockSet then
+			env._OrigClockSet = GameClock.set
+		end
+		local origClockSet = env._OrigClockSet
+		GameClock.set = function(spd: any)
+			origClockSet(spd)
+			if env._APL_SpeedScale and env._APL_SpeedScale > 1 then
+				GameClock.k = env._APL_SpeedScale
+			end
+		end
+		GameClock.k = scale
+	end
+
+	-- 2. Disable battle/special/item animations & FX
+	if Config.Performance.disableAnimations then
+		env._APL_NoAnimActive = true
+		setCutLayerVisible(false)
+
+		-- Hook Moves & ItemFX once (checked dynamically via env._APL_NoAnimActive)
+		if type(hookfunction) == "function" then
+			env._OrigNoAnim = type(env._OrigNoAnim) == "table" and env._OrigNoAnim or {}
+			local targets: { { key: string, tbl: any, fnName: string } } = {
+				{ key = "Moves.Attack", tbl = GameMoves, fnName = "Attack" },
+				{ key = "Moves.Special", tbl = GameMoves, fnName = "Special" },
+				{ key = "Moves.Transform", tbl = GameMoves, fnName = "Transform" },
+				{ key = "ItemFX.Event", tbl = GameItemFX, fnName = "Event" },
+			}
+			for _, t in ipairs(targets) do
+				if not env._OrigNoAnim[t.key] and type(t.tbl) == "table" and type(t.tbl[t.fnName]) == "function" then
+					pcall(function()
+						local origFn: any
+						origFn = hookfunction(t.tbl[t.fnName], function(...)
+							if env._APL_NoAnimActive then
+								return
+							end
+							return origFn(...)
+						end)
+						env._OrigNoAnim[t.key] = origFn
+					end)
+				end
+			end
+		end
+
+		-- Patch FX spawners to lightweight no-ops (save originals once for clean Restore)
+		if type(GameFX) == "table" then
+			env._OrigFX = type(env._OrigFX) == "table" and env._OrigFX or {}
+			for _, fnKey in ipairs(FX_NOOP_KEYS) do
+				if type(GameFX[fnKey]) == "function" then
+					if not env._OrigFX[fnKey] then
+						env._OrigFX[fnKey] = GameFX[fnKey]
+					end
+					GameFX[fnKey] = function()
+						return nil
+					end
+				end
+			end
+		end
+	end
+
+	-- 3. Lock FPS cap (saves CPU/GPU across multi-account farming)
+	local targetFps = tonumber(Config.Performance.lockFps)
+	if targetFps and targetFps > 0 and type(setfpscap) == "function" then
+		pcall(setfpscap, math.floor(targetFps))
+		env._APL_FpsLocked = true
+	end
+
+	logDebug(("Applied SpeedAndNoAnim (Clock.k=%s, noAnim=%s, lockFps=%s)."):format(tostring(scale), tostring(Config.Performance.disableAnimations), tostring(targetFps or "off")))
+end
+
+function SpeedAndNoAnim.Restore()
+	env._APL_SpeedScale = nil
+	env._APL_NoAnimActive = false
+	setCutLayerVisible(true)
+	if env._APL_FpsLocked and type(setfpscap) == "function" then
+		pcall(setfpscap, 60)
+		env._APL_FpsLocked = false
+	end
+
+	if type(GameClock) == "table" and type(env._OrigClockSet) == "function" then
+		GameClock.set = env._OrigClockSet
+		pcall(GameClock.set, GameClock.speed or Defs.DesignSpeed)
+	end
+
+	if type(GameFX) == "table" and type(env._OrigFX) == "table" then
+		for fnKey, origFn in pairs(env._OrigFX) do
+			if type(origFn) == "function" then
+				GameFX[fnKey] = origFn
+			end
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- 4.6 Auto-Close All Reward / Result / Popup / Loot Screens
+--------------------------------------------------------------------------------
+local RewardCloser = {
+	watched = {} :: { [Instance]: boolean },
+	hiddenBanners = {} :: { [GuiObject]: boolean },
+}
+
+local REWARD_CLOSE_NAMES: { [string]: boolean } = {
+	StoryResult = true,
+	RaidResult = true,
+	DungeonResult = true,
+	ElemResult = true,
+	RushResult = true,
+	ArenaResult = true,
+	GuildBossResult = true,
+	DuelResult = true,
+	PityWarn = true,
+}
+
+local REWARD_BANNER_NAMES: { [string]: boolean } = {
+	Loot = true,
+	Toasts = true,
+	QuietToasts = true,
+}
+
+local function isRewardPopup(inst: Instance): boolean
+	if not inst:IsA("GuiObject") then
+		return false
+	end
+	if REWARD_CLOSE_NAMES[inst.Name] then
+		return true
+	end
+	if inst:GetAttribute("Result") == true then
+		return true
+	end
+	local lower = string.lower(inst.Name)
+	if string.find(lower, "result", 1, true)
+		or string.find(lower, "reward", 1, true)
+		or string.find(lower, "hatch", 1, true)
+		or string.find(lower, "pitywarn", 1, true)
+	then
+		return true
+	end
+	return false
+end
+
+local function dismissGuiObject(inst: Instance)
+	if not Config.Settings.autoCloseRewards then
+		return
+	end
+	if not inst:IsA("GuiObject") then
+		return
+	end
+	if REWARD_BANNER_NAMES[inst.Name] then
+		if inst.Visible then
+			inst.Visible = false
+			RewardCloser.hiddenBanners[inst] = true
+		end
+		return
+	end
+	if not isRewardPopup(inst) or not inst.Visible then
+		return
+	end
+	if inst.Name == "PityWarn" then
+		pcall(function()
+			inst:Destroy()
+		end)
+		return
+	end
+	if GameUIKit and type(GameUIKit.close) == "function" then
+		pcall(GameUIKit.close, inst)
+	end
+	if inst.Parent and inst.Visible then
+		inst.Visible = false
+	end
+end
+
+local function watchHudChild(maidRef: any, ch: Instance)
+	if RewardCloser.watched[ch] or not ch:IsA("GuiObject") then
+		return
+	end
+	if not (REWARD_BANNER_NAMES[ch.Name] or isRewardPopup(ch)) then
+		return
+	end
+	RewardCloser.watched[ch] = true
+	dismissGuiObject(ch)
+	maidRef:Give(ch:GetPropertyChangedSignal("Visible"):Connect(function()
+		if ch.Visible then
+			task.defer(dismissGuiObject, ch)
+		end
+	end))
+end
+
+local function getRollBrawlHud(): Instance?
+	local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+	local rb = pg and pg:FindFirstChild("RollBrawl")
+	return rb and rb:FindFirstChild("HUD") or nil
+end
+
+function RewardCloser.Attach(maidRef: any)
+	if not Config.Settings.autoCloseRewards then
+		return
+	end
+	local hud = getRollBrawlHud()
+	if not hud then
+		return
+	end
+	for _, ch in ipairs(hud:GetChildren()) do
+		watchHudChild(maidRef, ch)
+	end
+	maidRef:Give(hud.ChildAdded:Connect(function(ch: Instance)
+		task.defer(function()
+			watchHudChild(maidRef, ch)
+			dismissGuiObject(ch)
+		end)
+	end))
+end
+
+function RewardCloser.Sweep(maidRef: any)
+	if not Config.Settings.autoCloseRewards then
+		return
+	end
+	local hud = getRollBrawlHud()
+	if not hud then
+		return
+	end
+	for _, ch in ipairs(hud:GetChildren()) do
+		if REWARD_BANNER_NAMES[ch.Name] or isRewardPopup(ch) then
+			watchHudChild(maidRef, ch)
+			dismissGuiObject(ch)
+		end
+	end
+end
+
+function RewardCloser.Restore()
+	for obj in pairs(RewardCloser.hiddenBanners) do
+		if obj and obj.Parent then
+			pcall(function()
+				obj.Visible = true
+			end)
+		end
+	end
+	table.clear(RewardCloser.hiddenBanners)
+	table.clear(RewardCloser.watched)
+end
+
+--------------------------------------------------------------------------------
+-- 5. GameState (Live Event-Driven Telemetry)
+--------------------------------------------------------------------------------
+local GameState = {
+	inStory = false,
+	inRaid = false,
+	currentRaidBoss = "",
+	currentRaidDiff = 1,
+	currentStage = 0,
+	currentDiff = 1,
+	lastBattleAt = 0,
+	lastClaimAt = 0,
+	lastTeamSwapAt = 0,
+	startedAt = os.clock(),
+	cooldowns = {
+		gear = {} :: { [string]: number },
+		crest = {} :: { [string]: number },
+		pet = {} :: { [string]: number },
+		rollUntil = 0,
+		raidUntil = 0,
+	},
+	raidAdaptive = {
+		maxSafeDiff = {} :: { [string]: number },
+		lastPowerAtStepDown = {} :: { [string]: number },
+		stepDownAt = {} :: { [string]: number },
+		consecutiveLosses = 0,
+		consecutiveWins = 0,
+	},
+	fallback = {
+		raidNormalFailedUntil = 0,
+		raidNormalFailedPower = 0,
+		storyFailedUntil = 0,
+		storyFailedPower = 0,
+	},
+	stats = {
+		clears = 0,
+		rolls = 0,
+		gearUpgrades = 0,
+		crestRolls = 0,
+	},
+	status = {
+		state = "Init",
+		action = "Starting...",
+		teamSummary = "-",
+		stageSummary = "-",
+	},
+}
+
+function GameState.GetData(): { [string]: any }?
+	local ok, d = pcall(GameUI.Data)
+	if ok and type(d) == "table" then
+		return d
+	end
+	return nil
+end
+
+local function getTeamPowerSafe(data: { [string]: any }): number
+	if type(Meta.TeamPower) == "function" then
+		local okP, val = pcall(Meta.TeamPower, data)
+		if okP and type(val) == "number" and val > 0 then
+			return val
+		end
+	end
+	-- Fallback estimate if Meta.TeamPower is unavailable in this thread context
+	local total = 0
+	local team = type(data.team) == "table" and data.team or {}
+	local lvMap = type(data.lv) == "table" and data.lv or {}
+	local evoMap = type(data.evo) == "table" and data.evo or {}
+	for _, charKey in ipairs(team) do
+		local def = Defs.Chars and Defs.Chars[charKey]
+		if def then
+			local rar = (def.divine and 6) or (def.secret and 5) or (tonumber(def.rarity) or 1)
+			local lv = tonumber(lvMap[charKey]) or 1
+			local evoMult = evoMap[charKey] == true and 1.45 or 1.0
+			total += (rar * 2500 + lv * 220) * evoMult
+		end
+	end
+	return total
+end
+
+function GameState.AttachListeners(maid: any)
+	local battleEvent = getEvent("Battle")
+	if battleEvent then
+		maid:Give(battleEvent.OnClientEvent:Connect(function(kind: any, payload: any)
+			GameState.lastBattleAt = os.clock()
+			if kind == "state" and type(payload) == "table" then
+				if type(payload.story) == "table" then
+					GameState.inStory = true
+					GameState.inRaid = false
+					GameState.currentStage = tonumber(payload.story.stage) or GameState.currentStage
+					GameState.currentDiff = tonumber(payload.story.diff) or GameState.currentDiff
+				elseif payload.raid ~= nil or payload.mode == "raid" then
+					GameState.inRaid = true
+					GameState.inStory = false
+					if type(payload.raid) == "table" then
+						if tonumber(payload.raid.diff) then
+							GameState.currentRaidDiff = tonumber(payload.raid.diff) :: number
+						end
+						if payload.raid.boss then
+							local okB, rBoss = pcall(Raid.Boss, payload.raid.boss)
+							if okB and type(rBoss) == "string" and rBoss ~= "" then
+								GameState.currentRaidBoss = rBoss
+							end
+						end
+					end
+				else
+					GameState.inStory = false
+					GameState.inRaid = false
+				end
+			elseif kind == "cleared" then
+				GameState.stats.clears += 1
+			elseif kind == "storyend" and type(payload) == "table" then
+				if payload.win == true then
+					GameState.fallback.storyFailedUntil = 0
+					GameState.stats.clears += 1
+				else
+					local curData = GameState.GetData()
+					GameState.fallback.storyFailedUntil = os.clock() + 180
+					GameState.fallback.storyFailedPower = curData and getTeamPowerSafe(curData) or 0
+					GameState.inStory = false
+					logDebug("Story lost -> falling back to Infinite Mode (inf)")
+				end
+			elseif kind == "raidend" and type(payload) == "table" then
+				-- Verified from Client.RaidUI:2596: win check is `payload.result == "win"`, with `payload.boss` and `payload.diff`
+				local okB, resolvedBoss = pcall(Raid.Boss, payload.boss)
+				local bKey = (okB and type(resolvedBoss) == "string" and resolvedBoss ~= "")
+					and resolvedBoss
+					or (GameState.currentRaidBoss ~= "" and GameState.currentRaidBoss or tostring(Config.Raid.bossKey or "raid_gun"))
+				local finishedDiff = tonumber(payload.diff) or GameState.currentRaidDiff or 1
+				local won = (payload.result == "win") or (payload.win == true)
+
+				if won then
+					GameState.stats.clears += 1
+					GameState.raidAdaptive.consecutiveWins += 1
+					GameState.raidAdaptive.consecutiveLosses = 0
+					local winsNeed = tonumber(Config.Raid.winsToStepUp) or 5
+					local maxD = math.clamp(tonumber(Config.Raid.maxDiff) or 3, 1, 3)
+					local curCap = GameState.raidAdaptive.maxSafeDiff[bKey]
+					if curCap and curCap < maxD and GameState.raidAdaptive.consecutiveWins >= winsNeed then
+						local prevPow = GameState.raidAdaptive.lastPowerAtStepDown[bKey] or 0
+						local growth = tonumber(Config.Raid.stepUpPowerGrowth) or 1.10
+						local curData = GameState.GetData()
+						local curPow = curData and getTeamPowerSafe(curData) or 0
+						-- Never step back up after a step-down until team power has increased by at least +10%
+						if prevPow > 0 and curPow >= prevPow * growth then
+							GameState.raidAdaptive.maxSafeDiff[bKey] = curCap + 1
+							GameState.raidAdaptive.consecutiveWins = 0
+							GameState.cooldowns.raidUntil = 0
+							GameState.inRaid = false -- Leave & re-enter at higher difficulty
+							logDebug(("Raid %s: %d wins & power +10%% -> stepping UP to diff %d"):format(bKey, winsNeed, curCap + 1))
+						end
+					end
+				else
+					GameState.raidAdaptive.consecutiveLosses += 1
+					GameState.raidAdaptive.consecutiveWins = 0
+					local lossLimit = tonumber(Config.Raid.lossesToStepDown) or 1
+					if GameState.raidAdaptive.consecutiveLosses >= lossLimit then
+						GameState.raidAdaptive.consecutiveLosses = 0
+						local curData = GameState.GetData()
+						local curPow = curData and getTeamPowerSafe(curData) or 0
+						if finishedDiff <= 1 then
+							-- Lost even on Raid NORMAL -> fall back to latest Story stage (and Infinite if Story fails)
+							GameState.fallback.raidNormalFailedUntil = os.clock() + 180
+							GameState.fallback.raidNormalFailedPower = curPow
+							GameState.inRaid = false
+							logDebug("Raid NORMAL lost -> falling back to latest Story stage")
+						else
+							local nextSafe = math.max(1, finishedDiff - 1)
+							GameState.raidAdaptive.maxSafeDiff[bKey] = nextSafe
+							GameState.raidAdaptive.stepDownAt[bKey] = os.clock()
+							GameState.raidAdaptive.lastPowerAtStepDown[bKey] = curPow
+							GameState.cooldowns.raidUntil = 0
+							GameState.inRaid = false -- Leave & re-enter at lower difficulty immediately
+							logDebug(("Raid %s (diff %d): loss -> stepping DOWN to diff %d"):format(bKey, finishedDiff, nextSafe))
+						end
+					end
+				end
+			end
+		end))
+	end
+end
+
+--------------------------------------------------------------------------------
+-- 6. Pure Decision Helpers (Role / Meta / Banner / Gear / Crest / Story)
+--------------------------------------------------------------------------------
+local function getUnitRoleCategory(charDef: { [string]: any }): string
+	local rawRole = Balance.ClassRole[charDef.class] or charDef.class or ""
+	if rawRole == "dps" or rawRole == "balanced" then
+		return "damage"
+	elseif rawRole == "tank" then
+		return "tank"
+	elseif rawRole == "healer" then
+		return "healer"
+	elseif rawRole == "support" then
+		return "support"
+	end
+	return "damage"
+end
+
+local function isUnitSecret(charKey: string, def: { [string]: any }?): boolean
+	if type(Defs.IsSecret) == "function" then
+		local ok, res = pcall(Defs.IsSecret, charKey)
+		if ok and res == true then
+			return true
+		end
+	end
+	return type(def) == "table" and def.secret == true
+end
+
+local function isUnitDivine(charKey: string, def: { [string]: any }?): boolean
+	if type(Defs.LiveDivines) == "table" and Defs.LiveDivines[charKey] == true then
+		return true
+	end
+	return type(def) == "table" and def.divine == true
+end
+
+local function computeUnitScore(charKey: string, data: { [string]: any }, roleCategory: string): number
+	local def = Defs.Chars and Defs.Chars[charKey]
+	if not def or def.test == true then
+		return -1
+	end
+
+	local rarityTier = (isUnitDivine(charKey, def) and 6) or (isUnitSecret(charKey, def) and 5) or (tonumber(def.rarity) or 1)
+	local evoBonus = (type(data.evo) == "table" and data.evo[charKey] == true) and 50000 or 0
+	local lv = (type(data.lv) == "table" and tonumber(data.lv[charKey])) or 1
+	local dupes = (type(data.owned) == "table" and tonumber(data.owned[charKey])) or 0
+	local baseStat = (tonumber(def.atk) or 0) * 10 + (tonumber(def.hp) or 0) * 0.15
+	local tiebreaker = evoBonus + lv * 100 + dupes * 500 + baseStat * 5
+
+	-- Tier 1: Strictly follow Beebom Meta Tier List order when the unit is listed
+	local prioList = Config.MetaTeam.priority[roleCategory]
+	if type(prioList) == "table" then
+		for idx, id in ipairs(prioList) do
+			if id == charKey then
+				return 100000000 + (100 - idx) * 1000000 + tiebreaker
+			end
+		end
+	end
+
+	-- Fallback for unlisted / future units: rank by rarity tier + stats
+	return rarityTier * 1000000 + tiebreaker
+end
+
+local function buildOptimalMetaTeam(data: { [string]: any }): ({ string }, { [string]: number }, boolean)
+	local owned = data.owned
+	if type(owned) ~= "table" then
+		return {}, {}, false
+	end
+
+	local maxTeamSize = tonumber(Defs.TeamSize) or 4
+	local ownedKeys: { string } = {}
+	for k, count in pairs(owned) do
+		local def = Defs.Chars and Defs.Chars[k]
+		if count ~= nil and def and def.test ~= true then
+			table.insert(ownedKeys, k)
+		end
+	end
+	if #ownedKeys == 0 then
+		return {}, {}, false
+	end
+
+	local chosen: { string } = {}
+	local used: { [string]: boolean } = {}
+	local roleCounts: { [string]: number } = {}
+	local forceCredit: { [string]: number } = {}
+
+	-- Pass 0: Include any user-pinned forceUnits that are owned
+	if type(Config.MetaTeam.forceUnits) == "table" then
+		for _, charKey in ipairs(Config.MetaTeam.forceUnits) do
+			if #chosen >= maxTeamSize then
+				break
+			end
+			if type(charKey) == "string" and owned[charKey] ~= nil and not used[charKey] and Defs.Chars[charKey] then
+				table.insert(chosen, charKey)
+				used[charKey] = true
+				local cat = getUnitRoleCategory(Defs.Chars[charKey])
+				roleCounts[cat] = (roleCounts[cat] or 0) + 1
+				forceCredit[cat] = (forceCredit[cat] or 0) + 1
+			end
+		end
+	end
+
+	-- Pass 1: In "roles" mode, pick best unused unit for each configured slot (supports duplicate roles e.g. 2x damage)
+	if Config.MetaTeam.mode ~= "best_power" then
+		for _, targetRole in ipairs(Config.MetaTeam.slots) do
+			if #chosen >= maxTeamSize then
+				break
+			end
+			if (forceCredit[targetRole] or 0) > 0 then
+				forceCredit[targetRole] -= 1
+			else
+				local bestKey: string? = nil
+				local bestScore = -1
+				for _, charKey in ipairs(ownedKeys) do
+					if not used[charKey] then
+						local def = Defs.Chars[charKey]
+						if def and getUnitRoleCategory(def) == targetRole then
+							local sc = computeUnitScore(charKey, data, targetRole)
+							if sc > bestScore then
+								bestScore = sc
+								bestKey = charKey
+							end
+						end
+					end
+				end
+				if bestKey then
+					table.insert(chosen, bestKey)
+					used[bestKey] = true
+					roleCounts[targetRole] = (roleCounts[targetRole] or 0) + 1
+				end
+			end
+		end
+	end
+
+	-- Pass 2: Fill any remaining slots up to maxTeamSize with strongest owned units overall
+	while #chosen < maxTeamSize do
+		local bestKey: string? = nil
+		local bestScore = -1
+		for _, charKey in ipairs(ownedKeys) do
+			if not used[charKey] then
+				local def = Defs.Chars[charKey]
+				local cat = def and getUnitRoleCategory(def) or "damage"
+				local sc = computeUnitScore(charKey, data, cat)
+				if sc > bestScore then
+					bestScore = sc
+					bestKey = charKey
+				end
+			end
+		end
+		if not bestKey then
+			break
+		end
+		table.insert(chosen, bestKey)
+		used[bestKey] = true
+		local cat = getUnitRoleCategory(Defs.Chars[bestKey])
+		roleCounts[cat] = (roleCounts[cat] or 0) + 1
+	end
+
+	-- Formation sort (verified from Client.Field u3: Slot 1 X=410 is Front-most -> Slot 4 X=90 is Back-most)
+	-- Front -> Back order: tank (1) -> fighter (2) -> support (3) -> healer (4) -> ranged (5, always in back)
+	local FORMATION_RANK: { [string]: number } = {
+		tank = 1,
+		fighter = 2,
+		support = 3,
+		healer = 4,
+		ranged = 5,
+	}
+	table.sort(chosen, function(a: string, b: string): boolean
+		local defA = Defs.Chars and Defs.Chars[a]
+		local defB = Defs.Chars and Defs.Chars[b]
+		local rankA = (defA and FORMATION_RANK[defA.class]) or 3
+		local rankB = (defB and FORMATION_RANK[defB.class]) or 3
+		if rankA ~= rankB then
+			return rankA < rankB
+		end
+		-- Same class: higher HP stands slightly further forward
+		local hpA = (defA and tonumber(defA.hp)) or 0
+		local hpB = (defB and tonumber(defB.hp)) or 0
+		if hpA ~= hpB then
+			return hpA > hpB
+		end
+		return a < b
+	end)
+
+	-- Compare with current team (exact slot order)
+	local curTeam = type(data.team) == "table" and data.team or {}
+	local needsSwap = (#chosen ~= #curTeam)
+	if not needsSwap then
+		for i = 1, #chosen do
+			if chosen[i] ~= curTeam[i] then
+				needsSwap = true
+				break
+			end
+		end
+	end
+
+	return chosen, roleCounts, needsSwap
+end
+
+local function getUnitPlus(data: { [string]: any }, charKey: string): number
+	if type(data.owned) ~= "table" or data.owned[charKey] == nil then
+		return -1
+	end
+	return tonumber(data.owned[charKey]) or 0
+end
+
+local function findWantedLiveBanner(data: { [string]: any }, roleCounts: { [string]: number }): { [string]: any }?
+	if not Config.Roll.enabled then
+		return nil
+	end
+	local gems = tonumber(data.gems) or 0
+	local availGems = gems - Config.Roll.reserveGems
+	if availGems < Config.Roll.singleRollCost then
+		return nil
+	end
+
+	local wantCount = tonumber(Config.Roll.rollCount) or 10
+	local fiftyCost = tonumber(Config.Roll.fiftyRollCost) or 2500
+	local rollCount = 1
+	if wantCount >= 50 and availGems >= fiftyCost then
+		rollCount = 50
+	elseif wantCount >= 10 and availGems >= Config.Roll.tenRollCost then
+		rollCount = 10
+	end
+	local targetPlus = tonumber(Config.Roll.targetPlus) or 5
+	local nowSec = (type(Defs.ServerNow) == "function" and Defs.ServerNow()) or os.time()
+
+	-- Build quick lookup for pinned forceUnits & check if all 4 main units have reached +targetPlus (+5)
+	local forceSet: { [string]: boolean } = {}
+	local anyForceUnfinished = false
+	if type(Config.MetaTeam.forceUnits) == "table" then
+		for _, id in ipairs(Config.MetaTeam.forceUnits) do
+			if type(id) == "string" then
+				forceSet[id] = true
+				if getUnitPlus(data, id) < targetPlus then
+					anyForceUnfinished = true
+				end
+			end
+		end
+	end
+
+	-- Collect all currently rollable candidates from BOTH event banners and rotating standard featured banner
+	if Config.Roll.rollImmediateOnWanted then
+		local bestPlan: { [string]: any }? = nil
+		local bestPriority = math.huge
+
+		local function considerCandidate(unitId: string, bannerId: string?, labelPrefix: string)
+			local isForce = forceSet[unitId] == true
+			-- Phase 1: While any of the 4 main forceUnits is < +5, ONLY roll those 4 main units (save gems for them!)
+			if Config.Roll.finishForceUnitsFirst and anyForceUnfinished then
+				if not isForce then
+					return
+				end
+			else
+				-- Phase 2: All 4 main units are +5 -> roll S-Tier meta units only
+				if not Config.Roll.wantedUnits[unitId] then
+					return
+				end
+			end
+			local curPlus = getUnitPlus(data, unitId)
+			if curPlus >= targetPlus then
+				return
+			end
+			local isNew = curPlus < 0
+			-- Priority 1: unowned forceUnit, 2: forceUnit < +5, 3: unowned wantedUnit, 4: wantedUnit < +5
+			local prio = if isForce and isNew
+				then 1
+				elseif isForce then 2
+				elseif isNew then 3
+				else 4
+			if prio < bestPriority then
+				bestPriority = prio
+				local curLabel = isNew and "NEW" or ("+" .. tostring(curPlus))
+				bestPlan = {
+					bannerId = bannerId,
+					count = rollCount,
+					reason = ("%s %s (%s -> +%d)"):format(labelPrefix, tostring(unitId), curLabel, targetPlus),
+					featuredKey = unitId,
+				}
+			end
+		end
+
+		-- Check rotating standard featured banner (BannerUI.FeaturedNow)
+		if Config.Roll.checkStandardFeatured and type(BannerUI.FeaturedNow) == "function" then
+			local okF, featNow = pcall(BannerUI.FeaturedNow)
+			if okF and type(featNow) == "string" then
+				considerCandidate(featNow, nil, "Roll featured")
+			end
+		end
+
+		-- Check all live event banners (Defs.Banners)
+		if type(Defs.Banners) == "table" then
+			for _, banner in ipairs(Defs.Banners) do
+				local okLive, isLive = pcall(Defs.BannerLive, banner, nowSec)
+				if okLive and isLive then
+					local pools = { banner.featured, banner.legends }
+					for _, pool in ipairs(pools) do
+						if type(pool) == "table" then
+							for _, unitId in ipairs(pool) do
+								considerCandidate(unitId, banner.id, "Roll")
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if bestPlan then
+			return bestPlan
+		end
+	end
+
+	-- 2. Fresh account: if missing any required slot count (e.g. 2x damage, 1x healer, 1x support), roll standard banner
+	if Config.Roll.alsoRollWhenMissingRole then
+		local requiredCounts: { [string]: number } = {}
+		for _, role in ipairs(Config.MetaTeam.slots) do
+			requiredCounts[role] = (requiredCounts[role] or 0) + 1
+		end
+		for role, need in pairs(requiredCounts) do
+			if (roleCounts[role] or 0) < need then
+				return {
+					bannerId = nil, -- Standard summon
+					count = rollCount,
+					reason = "Missing core role: " .. role,
+					featuredKey = nil,
+				}
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getFighterGearRole(charKey: string): string
+	local def = Defs.Chars and Defs.Chars[charKey]
+	if not def then
+		return "damage"
+	end
+	local cat = getUnitRoleCategory(def)
+	if cat == "tank" then
+		return "tank"
+	elseif cat == "healer" or cat == "support" then
+		return "support"
+	end
+	return "damage"
+end
+
+local function getGearRole(gearItem: { [string]: any }): string
+	if type(gearItem) ~= "table" then
+		return "damage"
+	end
+	local tmpl = gearItem.t
+	if type(tmpl) == "string" and type(Config.Gear.roleOverride) == "table" and Config.Gear.roleOverride[tmpl] then
+		return Config.Gear.roleOverride[tmpl]
+	end
+
+	local def = (type(tmpl) == "string" and Equip.Defs) and Equip.Defs[tmpl] or nil
+	local dmgScore, supScore, tankScore = 0, 0, 0
+
+	local function addStatWeight(statKey: string, weight: number)
+		if statKey == "atk" then
+			dmgScore += 2 * weight
+		elseif statKey == "crit" or statKey == "critDmg" then
+			dmgScore += 3.5 * weight
+		elseif statKey == "spd" then
+			dmgScore += 2 * weight
+		elseif statKey == "ls" then
+			dmgScore += 1.5 * weight
+		elseif statKey == "heal" then
+			supScore += 5 * weight
+		elseif statKey == "en" then
+			supScore += 3.5 * weight
+		elseif statKey == "sp" then
+			supScore += 2 * weight
+			dmgScore += 1 * weight
+		elseif statKey == "dr" then
+			tankScore += 4.5 * weight
+		elseif statKey == "dodge" then
+			tankScore += 2.5 * weight
+		elseif statKey == "hp" then
+			tankScore += 1.5 * weight
+			supScore += 0.5 * weight
+		end
+	end
+
+	if type(def) == "table" then
+		if type(def.stats) == "table" then
+			for idx, statKey in ipairs(def.stats) do
+				-- Earlier stats in def.stats are primary stats, so weight them higher
+				local w = (idx == 1) and 2.0 or ((idx == 2) and 1.4 or 1.0)
+				addStatWeight(tostring(statKey), w)
+			end
+		end
+		if type(def.pv) == "table" then
+			if def.pv.thorns or def.pv.burnBack then
+				tankScore += 4
+			end
+			if def.pv.undying then
+				tankScore += 2
+			end
+			if def.pv.revive then
+				supScore += 4
+			end
+			if def.pv.vsBoss or def.pv.splash then
+				dmgScore += 3
+			end
+		end
+		if type(def.ability) == "table" then
+			if def.ability.team then
+				supScore += 3
+			end
+			if def.ability.self then
+				tankScore += 2.5
+			end
+		end
+	elseif type(gearItem.s) == "table" then
+		for statKey in pairs(gearItem.s) do
+			addStatWeight(tostring(statKey), 1.0)
+		end
+	end
+
+	if tankScore >= dmgScore and tankScore >= supScore and tankScore > 0 then
+		return "tank"
+	elseif supScore >= dmgScore and supScore > 0 then
+		return "support"
+	end
+	return "damage"
+end
+
+local function scoreGear(gearItem: { [string]: any }): number
+	if type(gearItem) ~= "table" then
+		return -1
+	end
+	local r = tonumber(gearItem.r) or 1
+	local l = tonumber(gearItem.l) or 0
+	local q = 0
+	if type(Equip.Quality) == "function" then
+		local okQ, val = pcall(Equip.Quality, gearItem)
+		if okQ and type(val) == "number" then
+			q = val
+		end
+	end
+	local tBonus = (type(Config.Gear.tierBonus) == "table" and tonumber(Config.Gear.tierBonus[gearItem.t])) or 0
+	-- Rarity dominates, then Destructoid Gear Tier (S=30k, A=18k, B=8k), then Level & Quality
+	return r * 100000 + tBonus + l * 500 + q * 100
+end
+
+local function findBestGearAction(data: { [string]: any }, team: { string }): { [string]: any }?
+	if not Config.Gear.enabled or #team == 0 then
+		return nil
+	end
+	local gearBag = data.gear
+	local equipMap = type(data.equip) == "table" and data.equip or {}
+	if type(gearBag) ~= "table" then
+		return nil
+	end
+
+	local now = os.clock()
+	local gearSlots = tonumber(Meta.GearSlots) or 2
+	local onActiveTeam: { [string]: boolean } = {}
+	for _, charKey in ipairs(team) do
+		onActiveTeam[charKey] = true
+	end
+
+	-- Map currently worn gearId -> { owner, slot }
+	local wornBy: { [string]: { owner: string, slot: number } } = {}
+	for ownerKey, slots in pairs(equipMap) do
+		if type(slots) == "table" then
+			for sIdx, gid in pairs(slots) do
+				if type(gid) == "string" and gid ~= "" then
+					wornBy[gid] = { owner = ownerKey, slot = tonumber(sIdx) or 1 }
+				end
+			end
+		end
+	end
+
+	-- 1. Equip better unassigned (or bench-worn) gear onto active team members (matching role strictly)
+	if Config.Gear.autoEquipBest then
+		for _, charKey in ipairs(team) do
+			local wantedGearRole = getFighterGearRole(charKey)
+			local charSlots = type(equipMap[charKey]) == "table" and equipMap[charKey] or {}
+			for slotIdx = 1, gearSlots do
+				local curGearId = charSlots[slotIdx]
+				local curObj = (type(curGearId) == "string") and gearBag[curGearId] or nil
+				-- If currently wearing wrong-role gear, treat its score as -1 so any matching-role gear replaces it
+				local curMatchesRole = (curObj ~= nil) and (not Config.Gear.strictRoleMatch or getGearRole(curObj) == wantedGearRole)
+				local curScore = curMatchesRole and scoreGear(curObj) or -1
+
+				local bestId: string? = nil
+				local bestScore = curScore
+				local bestWorn: { owner: string, slot: number }? = nil
+
+				for gid, gObj in pairs(gearBag) do
+					local cdUntil = GameState.cooldowns.gear[gid] or 0
+					if now >= cdUntil then
+						local roleOk = (not Config.Gear.strictRoleMatch) or (getGearRole(gObj) == wantedGearRole)
+						if roleOk then
+							local wearer = wornBy[gid]
+							local canUse = (wearer == nil) or (Config.Gear.borrowFromBench and not onActiveTeam[wearer.owner])
+							if canUse then
+								-- Avoid duplicate same-name gear on same fighter if Meta.SameNameSlot says it belongs to another slot
+								local sameSlot = nil
+								if type(Meta.SameNameSlot) == "function" then
+									local okS, s = pcall(Meta.SameNameSlot, data, charKey, gid)
+									if okS then
+										sameSlot = s
+									end
+								end
+								if sameSlot == nil or sameSlot == slotIdx then
+									local sc = scoreGear(gObj)
+									if sc > bestScore then
+										bestScore = sc
+										bestId = gid
+										bestWorn = wearer
+									end
+								end
+							end
+						end
+					end
+				end
+
+				if bestId then
+					return {
+						kind = "equip",
+						charKey = charKey,
+						slot = slotIdx,
+						gearId = bestId,
+						unequipOwner = bestWorn and bestWorn.owner or nil,
+						unequipSlot = bestWorn and bestWorn.slot or nil,
+					}
+				end
+			end
+		end
+	end
+
+	-- Pre-compute kept S+A Legendary+ gear groups by template (g.t)
+	local minKeepR = tonumber(Config.Gear.minKeepRarity) or 4
+	local alwaysKeepR = tonumber(Config.Gear.alwaysKeepMinRarity) or 5
+	local minKeepTier = tonumber(Config.Gear.minKeepTierBonus) or 18000
+	local targetPerType = tonumber(Config.Gear.targetPerType) or 3
+	local targetPlus = tonumber(Config.Gear.targetPlusLevel) or 10
+	local tierMap = type(Config.Gear.tierBonus) == "table" and Config.Gear.tierBonus or {}
+
+	local function isKeptGear(gObj: { [string]: any }): boolean
+		local r = tonumber(gObj.r) or 1
+		-- Mythic (5) / Limited (6) / Secret (7) / Divine (8): always keep regardless of tier list
+		if r >= alwaysKeepR then
+			return true
+		end
+		-- Legendary (4): keep only if in S+A tier list
+		local tb = tonumber(tierMap[gObj.t]) or 0
+		return r >= minKeepR and tb >= minKeepTier
+	end
+
+	local function gearQuality(gObj: { [string]: any }): number
+		if type(Equip.Quality) == "function" then
+			local okQ, val = pcall(Equip.Quality, gObj)
+			if okQ and type(val) == "number" then
+				return val
+			end
+		end
+		return 0
+	end
+
+	-- Group all kept S+A Legendary+ gears by template ID
+	local byTemplate: { [string]: { { id: string, obj: { [string]: any }, r: number, l: number, q: number } } } = {}
+	for gid, gObj in pairs(gearBag) do
+		if type(gObj) == "table" and isKeptGear(gObj) and type(gObj.t) == "string" then
+			local list = byTemplate[gObj.t]
+			if not list then
+				list = {}
+				byTemplate[gObj.t] = list
+			end
+			table.insert(list, {
+				id = gid,
+				obj = gObj,
+				r = tonumber(gObj.r) or 1,
+				l = tonumber(gObj.l) or 0,
+				q = gearQuality(gObj),
+			})
+		end
+	end
+
+	-- Sort each kept template group: Rarity -> Level -> Equip.Quality (highest first)
+	local mainSet: { [string]: boolean } = {}
+	local maxedTypes: { [string]: boolean } = {}
+	for tmpl, list in pairs(byTemplate) do
+		table.sort(list, function(a, b)
+			if a.r ~= b.r then
+				return a.r > b.r
+			end
+			if a.l ~= b.l then
+				return a.l > b.l
+			end
+			if a.q ~= b.q then
+				return a.q > b.q
+			end
+			return a.id < b.id
+		end)
+		local maxedCount = 0
+		for i, entry in ipairs(list) do
+			if i <= targetPerType then
+				mainSet[entry.id] = true
+			end
+			if entry.l >= targetPlus then
+				maxedCount += 1
+			end
+		end
+		if maxedCount >= targetPerType then
+			maxedTypes[tmpl] = true
+		end
+	end
+
+	-- 2. Auto-Lock any main kept piece that reached +10
+	if Config.Gear.autoLockAtMax then
+		for gid in pairs(mainSet) do
+			local gObj = gearBag[gid]
+			if gObj and (tonumber(gObj.l) or 0) >= targetPlus and gObj.lk ~= true and now >= (GameState.cooldowns.gear[gid] or 0) then
+				return {
+					kind = "lock",
+					gearId = gid,
+				}
+			end
+		end
+	end
+
+	local gems = tonumber(data.gems) or 0
+	local reserve = math.max(tonumber(Config.Gear.minReserveGems) or 0, tonumber(Config.Roll.reserveGems) or 0)
+	local maxBaseLv = math.min(tonumber(Meta.GearMaxLevel) or 5, tonumber(Config.Gear.maxGearLevel) or 5)
+
+	-- 3. Auto-Limit Break (+5 -> +10) for kept S+A Legendary+ pieces using weakest unlocked/unworn duplicates
+	if Config.Gear.autoLimitBreak then
+		for tmpl, list in pairs(byTemplate) do
+			if not maxedTypes[tmpl] and #list > 1 then
+				for i = 1, math.min(targetPerType, #list) do
+					local entry = list[i]
+					local gid = entry.id
+					local gObj = entry.obj
+					if entry.l >= maxBaseLv and entry.l < targetPlus and now >= (GameState.cooldowns.gear[gid] or 0) then
+						local okStep, step = pcall(Meta.BreakStep, gObj)
+						if okStep and step then
+							local okNeed, need = pcall(Meta.BreakNeed, gObj)
+							local okCost, cost = pcall(Meta.BreakCost, gObj)
+							local needCount = (okNeed and tonumber(need)) or 1
+							local breakCost = (okCost and tonumber(cost)) or 0
+							if gems - reserve >= breakCost then
+								local okDupes, rawDupes = pcall(Meta.BreakDupes, data, gid)
+								if okDupes and type(rawDupes) == "table" and #rawDupes >= needCount then
+									local fodderPool: { { id: string, l: number, q: number } } = {}
+									for _, cid in ipairs(rawDupes) do
+										local cObj = gearBag[cid]
+										if cObj and not mainSet[cid] and cObj.lk ~= true and wornBy[cid] == nil and now >= (GameState.cooldowns.gear[cid] or 0) then
+											table.insert(fodderPool, {
+												id = cid,
+												l = tonumber(cObj.l) or 0,
+												q = gearQuality(cObj),
+											})
+										end
+									end
+									if #fodderPool >= needCount then
+										-- Sacrifice weakest duplicate first (lowest Level -> lowest Quality)
+										table.sort(fodderPool, function(a, b)
+											if a.l ~= b.l then
+												return a.l < b.l
+											end
+											return a.q < b.q
+										end)
+										local picked: { string } = {}
+										for k = 1, needCount do
+											table.insert(picked, fodderPool[k].id)
+										end
+										return {
+											kind = "limit",
+											gearId = gid,
+											fodderIds = picked,
+											level = entry.l,
+										}
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- 4. Auto-Upgrade (0 -> +5 using Gems): active team equipped gear first, then kept S+A main pieces with duplicates waiting
+	if Config.Gear.autoUpgradeEquipped then
+		local targetGearId: string? = nil
+		local lowestLv = maxBaseLv
+
+		-- 4A. Active team equipped gear
+		for _, charKey in ipairs(team) do
+			local charSlots = type(equipMap[charKey]) == "table" and equipMap[charKey] or {}
+			for slotIdx = 1, gearSlots do
+				local gid = charSlots[slotIdx]
+				local gObj = type(gid) == "string" and gearBag[gid] or nil
+				if gObj and now >= (GameState.cooldowns.gear[gid] or 0) then
+					local lv = tonumber(gObj.l) or 0
+					if lv < lowestLv then
+						local cost = 0
+						if type(Meta.UpgradeCost) == "function" then
+							local okC, c = pcall(Meta.UpgradeCost, gObj)
+							if okC and type(c) == "number" then
+								cost = c
+							end
+						end
+						if gems - reserve >= cost then
+							lowestLv = lv
+							targetGearId = gid
+						end
+					end
+				end
+			end
+		end
+
+		-- 4B. Main kept S+A pieces in bag that have duplicates waiting to Limit Break
+		if not targetGearId and Config.Gear.autoLimitBreak then
+			for tmpl, list in pairs(byTemplate) do
+				if not maxedTypes[tmpl] and #list > targetPerType then
+					for i = 1, math.min(targetPerType, #list) do
+						local entry = list[i]
+						if entry.l < lowestLv and now >= (GameState.cooldowns.gear[entry.id] or 0) then
+							local cost = 0
+							if type(Meta.UpgradeCost) == "function" then
+								local okC, c = pcall(Meta.UpgradeCost, entry.obj)
+								if okC and type(c) == "number" then
+									cost = c
+								end
+							end
+							if gems - reserve >= cost then
+								lowestLv = entry.l
+								targetGearId = entry.id
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if targetGearId then
+			return {
+				kind = "upgrade",
+				gearId = targetGearId,
+				level = lowestLv,
+			}
+		end
+	end
+
+	-- 5. Auto-Salvage: r < 4, NOT in S+A list, or excess copies when type already has 3x +10 (NEVER locked or worn)
+	if Config.Gear.autoSalvage then
+		local salvageBatch: { string } = {}
+		for gid, gObj in pairs(gearBag) do
+			if #salvageBatch >= 25 then
+				break
+			end
+			if type(gObj) == "table" and gObj.lk ~= true and wornBy[gid] == nil and now >= (GameState.cooldowns.gear[gid] or 0) then
+				local shouldSalvage = false
+				if not isKeptGear(gObj) then
+					shouldSalvage = true
+				elseif type(gObj.t) == "string" and maxedTypes[gObj.t] and not mainSet[gid] then
+					shouldSalvage = true
+				end
+				if shouldSalvage then
+					table.insert(salvageBatch, gid)
+				end
+			end
+		end
+		if #salvageBatch > 0 then
+			return {
+				kind = "salvagemany",
+				gearIds = salvageBatch,
+				gearId = salvageBatch[1],
+			}
+		end
+	end
+
+	return nil
+end
+
+local function getPetGradeId(pObj: { [string]: any }): string
+	if type(Pets.Grade) == "function" then
+		local okG, g = pcall(Pets.Grade, pObj)
+		if okG and type(g) == "table" and type(g.id) == "string" then
+			return g.id
+		end
+	end
+	return "D"
+end
+
+local function getPetQuality(pObj: { [string]: any }): number
+	if type(Pets.Quality) == "function" then
+		local okQ, q = pcall(Pets.Quality, pObj)
+		if okQ and type(q) == "number" then
+			return q
+		end
+	end
+	return 0
+end
+
+local function scorePet(pObj: { [string]: any }): number
+	if type(pObj) ~= "table" or type(pObj.k) ~= "string" then
+		return -1
+	end
+	local tierMap = type(Config.Pet.tierScore) == "table" and Config.Pet.tierScore or {}
+	local tScore = tonumber(tierMap[pObj.k]) or 0
+	local def = Pets.Defs and Pets.Defs[pObj.k]
+	local rar = (def and tonumber(def.r)) or 1
+	local st = tonumber(pObj.st) or 0
+	local shinyBonus = (pObj.sh ~= nil) and 15000 or 0
+	local gradeBonus = (getPetGradeId(pObj) == "S") and 8000 or 0
+	local qual = getPetQuality(pObj)
+	return tScore + rar * 25000 + shinyBonus + gradeBonus + st * 2000 + qual * 500
+end
+
+local function findBestPetAction(data: { [string]: any }): { [string]: any }?
+	if not Config.Pet.enabled then
+		return nil
+	end
+
+	local now = os.clock()
+	local petBag = type(data.petBag) == "table" and data.petBag or {}
+	local equippedId = type(data.petId) == "string" and data.petId or ""
+	local maxStars = tonumber(Pets.MaxStars) or 5
+
+	-- Group all pets in bag by species key (pObj.k)
+	type PetEntry = { id: string, obj: { [string]: any }, isS: boolean, shiny: boolean, st: number, q: number }
+	local bySpecies: { [string]: { PetEntry } } = {}
+	for pid, pObj in pairs(petBag) do
+		if type(pObj) == "table" and type(pObj.k) == "string" then
+			local list = bySpecies[pObj.k]
+			if not list then
+				list = {}
+				bySpecies[pObj.k] = list
+			end
+			table.insert(list, {
+				id = pid,
+				obj = pObj,
+				isS = getPetGradeId(pObj) == "S",
+				shiny = pObj.sh ~= nil,
+				st = tonumber(pObj.st) or 0,
+				q = getPetQuality(pObj),
+			})
+		end
+	end
+
+	-- Sort each species: Grade S first -> Shiny -> Quality -> Stars (highest first)
+	local bestS5IdBySpecies: { [string]: string } = {}
+	for sp, list in pairs(bySpecies) do
+		table.sort(list, function(a, b)
+			if a.isS ~= b.isS then
+				return a.isS
+			end
+			if a.shiny ~= b.shiny then
+				return a.shiny
+			end
+			if a.q ~= b.q then
+				return a.q > b.q
+			end
+			if a.st ~= b.st then
+				return a.st > b.st
+			end
+			return a.id < b.id
+		end)
+		for _, entry in ipairs(list) do
+			if entry.isS and entry.st >= maxStars then
+				bestS5IdBySpecies[sp] = entry.id
+				break
+			end
+		end
+	end
+
+	-- 1. Auto-Lock any Grade S 5-star pet so it can never be sold or fused away
+	if Config.Pet.autoLockS5 then
+		for _, s5Id in pairs(bestS5IdBySpecies) do
+			local pObj = petBag[s5Id]
+			if pObj and pObj.lk ~= true and now >= (GameState.cooldowns.pet[s5Id] or 0) then
+				return { kind = "lock", petId = s5Id }
+			end
+		end
+	end
+
+	-- 2. Auto-Sell duplicate copies of any species that ALREADY has a Grade S 5-star copy (frees room before hatching)
+	if Config.Pet.autoSellDupesAfterS5 then
+		local sellBatch: { string } = {}
+		for sp, s5Id in pairs(bestS5IdBySpecies) do
+			local list = bySpecies[sp]
+			if list then
+				for _, entry in ipairs(list) do
+					if #sellBatch >= 25 then
+						break
+					end
+					if entry.id ~= s5Id
+						and entry.id ~= equippedId
+						and entry.obj.lk ~= true
+						and now >= (GameState.cooldowns.pet[entry.id] or 0)
+					then
+						table.insert(sellBatch, entry.id)
+					end
+				end
+			end
+		end
+		if #sellBatch > 0 then
+			return { kind = "sellmany", petIds = sellBatch, petId = sellBatch[1] }
+		end
+	end
+
+	-- 3. Auto-Hatch all eggs in bag ("beast" eggs first, then "egg" Pet Eggs) if storage has room
+	if Config.Pet.autoHatch and type(Pets.Eggs) == "function" and type(Pets.Room) == "function" then
+		local okRoom, room = pcall(Pets.Room, data)
+		local freeSlots = (okRoom and tonumber(room)) or 0
+		if freeSlots > 0 then
+			local hatchCap = tonumber(Pets.HatchMany) or 10
+			for _, eggKind in ipairs({ "beast", "egg" }) do
+				if now >= (GameState.cooldowns.pet["hatch_" .. eggKind] or 0) then
+					local okE, eggCount = pcall(Pets.Eggs, data, eggKind)
+					local cnt = (okE and tonumber(eggCount)) or 0
+					if cnt > 0 then
+						local toOpen = math.clamp(math.min(cnt, freeSlots), 1, hatchCap)
+						return {
+							kind = "hatch",
+							eggKind = eggKind,
+							count = toOpen,
+							petId = "hatch_" .. eggKind,
+						}
+					end
+				end
+			end
+		end
+	end
+
+	-- 4. Auto-Fuse duplicates to +5 Stars (always fuses weakest unlocked/unequipped copy into the best copy of that species)
+	if Config.Pet.autoFuse then
+		for sp, list in pairs(bySpecies) do
+			if not bestS5IdBySpecies[sp] and #list > 1 then
+				local target = list[1]
+				if target.st < maxStars and now >= (GameState.cooldowns.pet[target.id] or 0) then
+					-- Pick weakest eligible fodder from the back of the sorted list
+					for i = #list, 2, -1 do
+						local fodder = list[i]
+						if fodder.id ~= equippedId
+							and fodder.obj.lk ~= true
+							and now >= (GameState.cooldowns.pet[fodder.id] or 0)
+						then
+							return {
+								kind = "fuse",
+								targetId = target.id,
+								fodderId = fodder.id,
+								species = sp,
+								stars = target.st,
+								petId = target.id,
+							}
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- 5. Auto-Equip best pet according to ProGameGuides Pets Tier List + stars/shiny/quality
+	if Config.Pet.autoEquipBest then
+		local bestId: string? = nil
+		local bestScore = -1
+		for pid, pObj in pairs(petBag) do
+			if now >= (GameState.cooldowns.pet[pid] or 0) then
+				local sc = scorePet(pObj)
+				if sc > bestScore then
+					bestScore = sc
+					bestId = pid
+				end
+			end
+		end
+		if bestId and bestId ~= equippedId then
+			return {
+				kind = "equip",
+				petId = bestId,
+				species = petBag[bestId] and petBag[bestId].k or "pet",
+			}
+		end
+	end
+
+	return nil
+end
+
+local function findBestCrestTarget(data: { [string]: any }, team: { string }): string?
+	if not Config.Crest.enabled or #team == 0 then
+		return nil
+	end
+	local tokens = tonumber(data.crestTokens) or 0
+	local cost = tonumber(Crests.RollCost) or 1
+	if tokens < cost then
+		return nil
+	end
+
+	local now = os.clock()
+	local crestsMap = type(data.crests) == "table" and data.crests or {}
+	local sTierSet = type(Config.Roll.wantedUnits) == "table" and Config.Roll.wantedUnits or {}
+	for _, charKey in ipairs(team) do
+		local def = Defs.Chars and Defs.Chars[charKey]
+		local isSTier = (sTierSet[charKey] == true) or (def ~= nil and (def.divine == true or def.secret == true))
+		if (not Config.Crest.onlySTierUnits or isSTier) and now >= (GameState.cooldowns.crest[charKey] or 0) then
+			local curCrestId = crestsMap[charKey]
+			local curRarity = 0
+			if type(curCrestId) == "string" and Crests.Defs and Crests.Defs[curCrestId] then
+				curRarity = tonumber(Crests.Defs[curCrestId].r) or 0
+			end
+			if curRarity < Config.Crest.minRarity then
+				return charKey
+			end
+		end
+	end
+
+	return nil
+end
+
+local function findNextStoryStage(data: { [string]: any }): (number?, number?)
+	if not Config.Story.enabled then
+		return nil, nil
+	end
+
+	local maxDiff = math.min(Config.Story.maxDiff, #(Story.Diffs or { 1 }))
+
+	-- 1. Prefer the game's official Story.Continue(data) -> (diffId, stageId) on the highest unlocked difficulty
+	if type(Story.Continue) == "function" then
+		local okC, cDiff, cStage = pcall(Story.Continue, data)
+		if okC and type(cDiff) == "number" and type(cStage) == "number" and cDiff >= 1 and cDiff <= maxDiff and cStage > 0 then
+			return cStage, cDiff
+		end
+	end
+
+	-- 2. Fallback: iterate from HIGHEST unlocked difficulty DOWN to 1 (so Normal 9-5 never shadows Hard/Nightmare/Abyss)
+	local bestStage: number? = nil
+	local bestDiff: number? = nil
+
+	for diffId = maxDiff, 1, -1 do
+		local okDiff, diffOpen = pcall(Story.DiffUnlocked, data, diffId)
+		if okDiff and diffOpen then
+			local okProg, prog = pcall(Story.Prog, data, diffId)
+			if okProg and type(prog) == "table" then
+				local okNext, nextSt = pcall(Story.Next, prog)
+				if okNext and type(nextSt) == "number" and nextSt > 0 then
+					return nextSt, diffId
+				end
+				-- If all cleared on this diff, keep highest cleared stage as farm fallback
+				local total = tonumber(Story.Count) or 65
+				for st = total, 1, -1 do
+					if (prog[st] or 0) > 0 then
+						bestStage = st
+						bestDiff = diffId
+						break
+					end
+				end
+			end
+		end
+	end
+
+	return bestStage or 1, bestDiff or 1
+end
+
+--------------------------------------------------------------------------------
+-- 7. Minimal Kaitun Overlay HUD
+--------------------------------------------------------------------------------
+local HUD = {
+	gui = nil :: ScreenGui?,
+	rootFrame = nil :: Frame?,
+	showBtn = nil :: TextButton?,
+	labels = {} :: { [string]: TextLabel },
+	lastText = {} :: { [string]: string },
+	lastImg = {} :: { [string]: string },
+	bars = {} :: { [string]: Frame },
+	statusDot = nil :: Frame?,
+	statusStroke = nil :: UIStroke?,
+	heroCards = {} :: { [number]: { img: ImageLabel, name: TextLabel, lvl: TextLabel, badge: TextLabel, badgeFrame: Frame, stroke: UIStroke } },
+	petCards = {} :: { [number]: { img: ImageLabel, name: TextLabel, meta: TextLabel, status: TextLabel } },
+	avatarImg = nil :: ImageLabel?,
+	wingLeftImg = nil :: ImageLabel?,
+	wingRightImg = nil :: ImageLabel?,
+	lastRenderAt = 0,
+	pauseBtn = nil :: TextButton?,
+	hidden = false,
+}
+
+local function setLabelText(key: string, value: string)
+	if HUD.lastText[key] == value then
+		return
+	end
+	HUD.lastText[key] = value
+	local lbl = HUD.labels[key]
+	if lbl then
+		lbl.Text = value
+	end
+end
+
+local function formatComma(n: number): string
+	local rounded = math.floor(n + 0.5)
+	local s = tostring(rounded)
+	local formatted = s
+	while true do
+		local nextStr, k = string.gsub(formatted, "^(-?%d+)(%d%d%d)", "%1,%2")
+		formatted = nextStr
+		if k == 0 then
+			break
+		end
+	end
+	return formatted
+end
+
+local function applyHeroSprite(img: ImageLabel?, cacheKey: string, charKey: string?, isEvo: boolean)
+	if not img then
+		return
+	end
+	local tag = (charKey or "") .. ":" .. (isEvo and "1" or "0")
+	if HUD.lastImg[cacheKey] == tag then
+		return
+	end
+	HUD.lastImg[cacheKey] = tag
+
+	if not charKey or charKey == "" or not GameAssets or type(Defs.Form) ~= "function" then
+		img.Image = ""
+		img.Visible = false
+		return
+	end
+
+	local okForm, form = pcall(Defs.Form, charKey, isEvo == true)
+	if not okForm or type(form) ~= "table" or type(form.img) ~= "string" then
+		img.Image = ""
+		img.Visible = false
+		return
+	end
+
+	local okId, assetId = pcall(GameAssets.Id, form.img)
+	if not okId or type(assetId) ~= "string" or assetId == "" then
+		img.Image = ""
+		img.Visible = false
+		return
+	end
+
+	img.Image = assetId
+	img.ScaleType = Enum.ScaleType.Fit
+	img.ResampleMode = Enum.ResamplerMode.Pixelated
+	local okSp, sp = pcall(GameAssets.Sprite, form.img)
+	if okSp and type(sp) == "table" and tonumber(sp.iw) and tonumber(sp.ih) then
+		img.ImageRectOffset = Vector2.new(0, 0)
+		img.ImageRectSize = Vector2.new(tonumber(sp.iw) :: number, tonumber(sp.ih) :: number)
+	else
+		img.ImageRectOffset = Vector2.new(0, 0)
+		img.ImageRectSize = Vector2.new(0, 0)
+	end
+	img.Visible = true
+end
+
+local function applyPetSprite(img: ImageLabel?, cacheKey: string, petObj: { [string]: any }?)
+	if not img then
+		return
+	end
+	local pKey = (type(petObj) == "table" and type(petObj.k) == "string") and petObj.k or ""
+	local pSh = (type(petObj) == "table" and tonumber(petObj.sh)) or 0
+	local tag = pKey .. ":" .. tostring(pSh)
+	if HUD.lastImg[cacheKey] == tag then
+		return
+	end
+	HUD.lastImg[cacheKey] = tag
+
+	if pKey == "" or not GameAssets or type(Pets.Art) ~= "function" then
+		img.Image = ""
+		img.Visible = false
+		return
+	end
+
+	local okForm, pForm = pcall(function()
+		return type(Pets.FormOfSh) == "function" and Pets.FormOfSh(pKey, pSh) or nil
+	end)
+	local okArt, artKey = pcall(Pets.Art, pKey, okForm and pForm or nil)
+	if not okArt or type(artKey) ~= "string" or artKey == "" then
+		img.Image = ""
+		img.Visible = false
+		return
+	end
+	local okId, assetId = pcall(GameAssets.Id, artKey)
+	if (not okId or type(assetId) ~= "string" or assetId == "") and pSh ~= 0 then
+		local okArtFb, artFb = pcall(Pets.Art, pKey, false)
+		if okArtFb and type(artFb) == "string" and artFb ~= "" then
+			artKey = artFb
+			okId, assetId = pcall(GameAssets.Id, artKey)
+		end
+	end
+	if not okId or type(assetId) ~= "string" or assetId == "" then
+		img.Image = ""
+		img.Visible = false
+		return
+	end
+
+	img.Image = assetId
+	img.ScaleType = Enum.ScaleType.Fit
+	img.ResampleMode = Enum.ResamplerMode.Pixelated
+	local okSp, sp = pcall(GameAssets.Sprite, artKey)
+	if okSp and type(sp) == "table" and tonumber(sp.iw) and tonumber(sp.ih) then
+		img.ImageRectOffset = Vector2.new(0, 0)
+		img.ImageRectSize = Vector2.new(tonumber(sp.iw) :: number, tonumber(sp.ih) :: number)
+	else
+		img.ImageRectOffset = Vector2.new(0, 0)
+		img.ImageRectSize = Vector2.new(0, 0)
+	end
+	img.Visible = true
+end
+
+local function makeGameIcon(iconName: string, parent: Instance, sizePx: number, pos: UDim2, zIndex: number, fallbackText: string, fallbackColor: Color3)
+	-- Try standalone asset first (e.g. crest_token, begg_0)
+	if GameAssets and type(GameAssets.Id) == "function" then
+		local okId, assetId = pcall(GameAssets.Id, iconName)
+		if okId and type(assetId) == "string" and assetId ~= "" then
+			local img = Instance.new("ImageLabel")
+			img.Name = "Icon_" .. iconName
+			img.BackgroundTransparency = 1
+			img.Size = UDim2.fromOffset(sizePx, sizePx)
+			img.Position = pos
+			img.AnchorPoint = Vector2.new(0, 0.5)
+			img.Image = assetId
+			img.ScaleType = Enum.ScaleType.Fit
+			img.ResampleMode = Enum.ResamplerMode.Pixelated
+			img.ZIndex = zIndex
+			img.Parent = parent
+			return img
+		end
+	end
+	-- Try UIKit atlas icon (e.g. i_gem, h_ore, i_gear, i_bag)
+	if GameUIKit and type(GameUIKit.icon) == "function" then
+		local okIcon, inst = pcall(GameUIKit.icon, iconName, parent, sizePx, pos, zIndex, Color3.fromRGB(255, 255, 255), Vector2.new(0, 0.5))
+		if okIcon and inst then
+			return inst
+		end
+	end
+	-- Fallback crisp text badge
+	local lbl = Instance.new("TextLabel")
+	lbl.Name = "IconFallback_" .. iconName
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.fromOffset(sizePx, sizePx)
+	lbl.Position = pos
+	lbl.AnchorPoint = Vector2.new(0, 0.5)
+	lbl.Font = Enum.Font.GothamBlack
+	lbl.TextSize = math.max(12, math.floor(sizePx * 0.65))
+	lbl.TextColor3 = fallbackColor
+	lbl.Text = fallbackText
+	lbl.ZIndex = zIndex
+	lbl.Parent = parent
+	return lbl
+end
+
+local function getGuiParent(): Instance
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			return hui
+		end
+	end
+	local okCore = pcall(function()
+		return CoreGui.Name
+	end)
+	if okCore then
+		return CoreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function stylePanel(frame: Frame, bg: Color3, border: Color3, radius: number, thickness: number): UIStroke
+	frame.BackgroundColor3 = bg
+	frame.BorderSizePixel = 0
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius)
+	c.Parent = frame
+	local s = Instance.new("UIStroke")
+	s.Color = border
+	s.Thickness = thickness
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = frame
+	return s
+end
+
+function HUD.Build(maid: any, onTogglePause: () -> boolean, onStop: () -> ())
+	if not Config.HUD.enabled then
+		return
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "APL_Kaitun_HUD"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999
+
+	-- Full-Screen Neon-Purple Dashboard Root
+	local root = Instance.new("Frame")
+	root.Name = "DashboardRoot"
+	root.Size = UDim2.fromScale(1, 1)
+	root.BackgroundColor3 = Color3.fromRGB(13, 7, 30)
+	root.BorderSizePixel = 0
+	root.ZIndex = 1
+	root.Parent = gui
+	HUD.rootFrame = root
+	HUD.hidden = false
+
+	local rootGrad = Instance.new("UIGradient")
+	rootGrad.Rotation = 135
+	rootGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0.0, Color3.fromRGB(14, 7, 34)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(27, 13, 62)),
+		ColorSequenceKeypoint.new(1.0, Color3.fromRGB(10, 6, 26)),
+	})
+	rootGrad.Parent = root
+
+	-- Subtle pixel-art map backdrop from game assets
+	if GameAssets and type(GameAssets.Id) == "function" then
+		local okBg, bgId = pcall(GameAssets.Id, "map_void")
+		if okBg and type(bgId) == "string" and bgId ~= "" then
+			local bgImg = Instance.new("ImageLabel")
+			bgImg.Name = "BackdropArt"
+			bgImg.Size = UDim2.fromScale(1, 1)
+			bgImg.BackgroundTransparency = 1
+			bgImg.Image = bgId
+			bgImg.ImageTransparency = 0.72
+			bgImg.ScaleType = Enum.ScaleType.Crop
+			bgImg.ResampleMode = Enum.ResamplerMode.Pixelated
+			bgImg.ZIndex = 2
+			bgImg.Parent = root
+		end
+	end
+
+	-- Decorative Left & Right Wing Hero Sprites (mirrors mockup side characters)
+	local wingLeft = Instance.new("ImageLabel")
+	wingLeft.Name = "WingLeftHero"
+	wingLeft.Size = UDim2.new(0.20, 0, 0.44, 0)
+	wingLeft.Position = UDim2.new(0.01, 0, 0.54, 0)
+	wingLeft.BackgroundTransparency = 1
+	wingLeft.ImageTransparency = 0.12
+	wingLeft.ScaleType = Enum.ScaleType.Fit
+	wingLeft.ResampleMode = Enum.ResamplerMode.Pixelated
+	wingLeft.ZIndex = 3
+	wingLeft.Parent = root
+	HUD.wingLeftImg = wingLeft
+
+	local wingRight = Instance.new("ImageLabel")
+	wingRight.Name = "WingRightHero"
+	wingRight.Size = UDim2.new(0.20, 0, 0.44, 0)
+	wingRight.Position = UDim2.new(0.79, 0, 0.54, 0)
+	wingRight.BackgroundTransparency = 1
+	wingRight.ImageTransparency = 0.12
+	wingRight.ScaleType = Enum.ScaleType.Fit
+	wingRight.ResampleMode = Enum.ResamplerMode.Pixelated
+	wingRight.ZIndex = 3
+	wingRight.Parent = root
+	HUD.wingRightImg = wingRight
+
+	-- Top-Right Controls (PAUSE | - Hide UI | X)
+	local ctrlBar = Instance.new("Frame")
+	ctrlBar.Name = "TopRightControls"
+	ctrlBar.Size = UDim2.fromOffset(214, 30)
+	ctrlBar.Position = UDim2.new(1, -18, 0, 14)
+	ctrlBar.AnchorPoint = Vector2.new(1, 0)
+	ctrlBar.BackgroundTransparency = 1
+	ctrlBar.ZIndex = 30
+	ctrlBar.Parent = root
+
+	local ctrlList = Instance.new("UIListLayout")
+	ctrlList.FillDirection = Enum.FillDirection.Horizontal
+	ctrlList.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	ctrlList.VerticalAlignment = Enum.VerticalAlignment.Center
+	ctrlList.Padding = UDim.new(0, 6)
+	ctrlList.Parent = ctrlBar
+
+	local function makeTopBtn(text: string, w: number, bg: Color3, border: Color3): TextButton
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.BackgroundColor3 = bg
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 11
+		b.TextColor3 = Color3.fromRGB(240, 244, 255)
+		b.Text = text
+		b.AutoButtonColor = true
+		b.ZIndex = 31
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 8)
+		c.Parent = b
+		local s = Instance.new("UIStroke")
+		s.Color = border
+		s.Thickness = 1.3
+		s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		s.Parent = b
+		b.Parent = ctrlBar
+		return b
+	end
+
+	local pauseBtn = makeTopBtn("PAUSE", 62, Color3.fromRGB(36, 56, 130), Color3.fromRGB(95, 145, 255))
+	local hideBtn = makeTopBtn("- Hide UI", 86, Color3.fromRGB(24, 15, 54), Color3.fromRGB(130, 85, 255))
+	local closeBtn = makeTopBtn("X", 28, Color3.fromRGB(135, 30, 48), Color3.fromRGB(240, 85, 110))
+	HUD.pauseBtn = pauseBtn
+
+	-- Floating "+ Show UI" pill when dashboard is hidden
+	local showBtn = Instance.new("TextButton")
+	showBtn.Name = "ShowUIPill"
+	showBtn.Size = UDim2.fromOffset(146, 32)
+	showBtn.Position = UDim2.new(1, -18, 0, 14)
+	showBtn.AnchorPoint = Vector2.new(1, 0)
+	showBtn.BackgroundColor3 = Color3.fromRGB(22, 13, 50)
+	showBtn.Font = Enum.Font.GothamBold
+	showBtn.TextSize = 12
+	showBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+	showBtn.Text = "+ Show UI  •  Online"
+	showBtn.AutoButtonColor = true
+	showBtn.Visible = false
+	showBtn.ZIndex = 40
+	local showCorner = Instance.new("UICorner")
+	showCorner.CornerRadius = UDim.new(0, 10)
+	showCorner.Parent = showBtn
+	local showStroke = Instance.new("UIStroke")
+	showStroke.Color = Color3.fromRGB(145, 92, 255)
+	showStroke.Thickness = 1.6
+	showStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	showStroke.Parent = showBtn
+	showBtn.Parent = gui
+	HUD.showBtn = showBtn
+
+	maid:Give(pauseBtn.MouseButton1Click:Connect(function()
+		local isPaused = onTogglePause()
+		pauseBtn.Text = isPaused and "PLAY" or "PAUSE"
+		pauseBtn.BackgroundColor3 = isPaused and Color3.fromRGB(32, 130, 78) or Color3.fromRGB(36, 56, 130)
+	end))
+
+	maid:Give(hideBtn.MouseButton1Click:Connect(function()
+		HUD.hidden = true
+		root.Visible = false
+		showBtn.Visible = true
+	end))
+
+	maid:Give(showBtn.MouseButton1Click:Connect(function()
+		HUD.hidden = false
+		root.Visible = true
+		showBtn.Visible = false
+	end))
+
+	maid:Give(closeBtn.MouseButton1Click:Connect(function()
+		onStop()
+	end))
+
+	-- Centered Dashboard Content Shell (760 x 568 base, auto-scaled to viewport)
+	local shell = Instance.new("Frame")
+	shell.Name = "DashboardShell"
+	shell.Size = UDim2.fromOffset(760, 568)
+	shell.Position = UDim2.fromScale(0.5, 0.5)
+	shell.AnchorPoint = Vector2.new(0.5, 0.5)
+	shell.BackgroundTransparency = 1
+	shell.ZIndex = 10
+	shell.Parent = root
+
+	local uiScale = Instance.new("UIScale")
+	uiScale.Scale = 1
+	uiScale.Parent = shell
+
+	local function updateScale()
+		local vp = gui.AbsoluteSize
+		if vp.X <= 0 or vp.Y <= 0 then
+			return
+		end
+		local sx = (vp.X - 36) / 760
+		local sy = (vp.Y - 36) / 568
+		uiScale.Scale = math.clamp(math.min(sx, sy), 0.55, 1.22)
+	end
+	updateScale()
+	maid:Give(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(updateScale))
+
+	local shellLayout = Instance.new("UIListLayout")
+	shellLayout.FillDirection = Enum.FillDirection.Vertical
+	shellLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	shellLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	shellLayout.Padding = UDim.new(0, 8)
+	shellLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	shellLayout.Parent = shell
+
+	----------------------------------------------------------------------------
+	-- ROW 0: Top Banner (Logo Left + Player Profile Card Right)
+	----------------------------------------------------------------------------
+	local topRow = Instance.new("Frame")
+	topRow.Name = "TopRow"
+	topRow.LayoutOrder = 1
+	topRow.Size = UDim2.new(1, 0, 0, 82)
+	topRow.BackgroundTransparency = 1
+	topRow.ZIndex = 11
+	topRow.Parent = shell
+
+	-- Logo Block (Left)
+	local logoBox = Instance.new("Frame")
+	logoBox.Size = UDim2.new(0.42, -8, 1, 0)
+	logoBox.Position = UDim2.fromOffset(0, 0)
+	logoBox.BackgroundTransparency = 1
+	logoBox.ZIndex = 12
+	logoBox.Parent = topRow
+
+	local logoTop = Instance.new("TextLabel")
+	logoTop.Size = UDim2.new(1, 0, 0, 34)
+	logoTop.Position = UDim2.fromOffset(4, 6)
+	logoTop.BackgroundTransparency = 1
+	logoTop.Font = Enum.Font.GothamBlack
+	logoTop.TextSize = 30
+	logoTop.TextColor3 = Color3.fromRGB(110, 238, 255)
+	logoTop.TextStrokeColor3 = Color3.fromRGB(58, 20, 128)
+	logoTop.TextStrokeTransparency = 0.1
+	logoTop.TextXAlignment = Enum.TextXAlignment.Left
+	logoTop.Text = "ANIME"
+	logoTop.ZIndex = 13
+	logoTop.Parent = logoBox
+
+	local logoBot = Instance.new("TextLabel")
+	logoBot.Size = UDim2.new(1, 0, 0, 34)
+	logoBot.Position = UDim2.fromOffset(4, 36)
+	logoBot.BackgroundTransparency = 1
+	logoBot.Font = Enum.Font.GothamBlack
+	logoBot.TextSize = 27
+	logoBot.TextColor3 = Color3.fromRGB(246, 240, 255)
+	logoBot.TextStrokeColor3 = Color3.fromRGB(115, 42, 225)
+	logoBot.TextStrokeTransparency = 0.05
+	logoBot.TextXAlignment = Enum.TextXAlignment.Left
+	logoBot.Text = "PIXEL LEGENDS"
+	logoBot.ZIndex = 13
+	logoBot.Parent = logoBox
+
+	-- Player Profile Card (Right)
+	local profileCard = Instance.new("Frame")
+	profileCard.Name = "ProfileCard"
+	profileCard.Size = UDim2.new(0.58, 0, 1, 0)
+	profileCard.Position = UDim2.new(0.42, 0, 0, 0)
+	profileCard.ZIndex = 12
+	stylePanel(profileCard, Color3.fromRGB(20, 11, 46), Color3.fromRGB(132, 74, 255), 10, 1.8)
+	profileCard.Parent = topRow
+
+	local avatarBox = Instance.new("Frame")
+	avatarBox.Size = UDim2.fromOffset(64, 64)
+	avatarBox.Position = UDim2.fromOffset(10, 9)
+	avatarBox.ZIndex = 13
+	stylePanel(avatarBox, Color3.fromRGB(32, 16, 72), Color3.fromRGB(162, 108, 255), 8, 1.5)
+	avatarBox.Parent = profileCard
+
+	local avatarImg = Instance.new("ImageLabel")
+	avatarImg.Size = UDim2.new(1, -6, 1, -6)
+	avatarImg.Position = UDim2.fromOffset(3, 3)
+	avatarImg.BackgroundTransparency = 1
+	avatarImg.ScaleType = Enum.ScaleType.Fit
+	avatarImg.ResampleMode = Enum.ResamplerMode.Pixelated
+	avatarImg.ZIndex = 14
+	avatarImg.Parent = avatarBox
+	HUD.avatarImg = avatarImg
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(1, -92, 0, 20)
+	nameLbl.Position = UDim2.fromOffset(84, 7)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Font = Enum.Font.GothamBlack
+	nameLbl.TextSize = 15
+	nameLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLbl.Text = (LocalPlayer and (LocalPlayer.DisplayName or LocalPlayer.Name)) or "Player"
+	nameLbl.ZIndex = 14
+	nameLbl.Parent = profileCard
+	HUD.labels.playerName = nameLbl
+
+	local lvlLbl = Instance.new("TextLabel")
+	lvlLbl.Size = UDim2.new(1, -92, 0, 16)
+	lvlLbl.Position = UDim2.fromOffset(84, 27)
+	lvlLbl.BackgroundTransparency = 1
+	lvlLbl.Font = Enum.Font.GothamBold
+	lvlLbl.TextSize = 12
+	lvlLbl.TextColor3 = Color3.fromRGB(255, 214, 74)
+	lvlLbl.TextXAlignment = Enum.TextXAlignment.Left
+	lvlLbl.Text = "Level : 1"
+	lvlLbl.ZIndex = 14
+	lvlLbl.Parent = profileCard
+	HUD.labels.playerLevel = lvlLbl
+
+	local stageLbl = Instance.new("TextLabel")
+	stageLbl.Size = UDim2.new(1, -92, 0, 16)
+	stageLbl.Position = UDim2.fromOffset(84, 43)
+	stageLbl.BackgroundTransparency = 1
+	stageLbl.Font = Enum.Font.GothamBold
+	stageLbl.TextSize = 12
+	stageLbl.TextColor3 = Color3.fromRGB(92, 232, 255)
+	stageLbl.TextXAlignment = Enum.TextXAlignment.Left
+	stageLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	stageLbl.Text = "Story Stage : -"
+	stageLbl.ZIndex = 14
+	stageLbl.Parent = profileCard
+	HUD.labels.storyStage = stageLbl
+
+	local expTrack = Instance.new("Frame")
+	expTrack.Size = UDim2.new(1, -158, 0, 10)
+	expTrack.Position = UDim2.fromOffset(84, 64)
+	expTrack.ZIndex = 13
+	stylePanel(expTrack, Color3.fromRGB(34, 18, 70), Color3.fromRGB(95, 58, 175), 5, 1)
+	expTrack.Parent = profileCard
+
+	local expFill = Instance.new("Frame")
+	expFill.Size = UDim2.fromScale(0, 1)
+	expFill.BackgroundColor3 = Color3.fromRGB(165, 92, 255)
+	expFill.BorderSizePixel = 0
+	expFill.ZIndex = 14
+	local expCorner = Instance.new("UICorner")
+	expCorner.CornerRadius = UDim.new(0, 5)
+	expCorner.Parent = expFill
+	local expGrad = Instance.new("UIGradient")
+	expGrad.Color = ColorSequence.new(Color3.fromRGB(130, 70, 255), Color3.fromRGB(70, 220, 255))
+	expGrad.Parent = expFill
+	expFill.Parent = expTrack
+	HUD.bars.exp = expFill
+
+	local expLbl = Instance.new("TextLabel")
+	expLbl.Size = UDim2.fromOffset(64, 14)
+	expLbl.Position = UDim2.new(1, -68, 0, 62)
+	expLbl.BackgroundTransparency = 1
+	expLbl.Font = Enum.Font.GothamBold
+	expLbl.TextSize = 11
+	expLbl.TextColor3 = Color3.fromRGB(220, 212, 255)
+	expLbl.TextXAlignment = Enum.TextXAlignment.Right
+	expLbl.Text = "EXP 0%"
+	expLbl.ZIndex = 14
+	expLbl.Parent = profileCard
+	HUD.labels.expPct = expLbl
+
+	----------------------------------------------------------------------------
+	-- ROW 1: Currency Strip (Gems | Ore | Crest Tokens)
+	----------------------------------------------------------------------------
+	local curRow = Instance.new("Frame")
+	curRow.Name = "CurrencyRow"
+	curRow.LayoutOrder = 2
+	curRow.Size = UDim2.new(1, 0, 0, 54)
+	curRow.BackgroundTransparency = 1
+	curRow.ZIndex = 11
+	curRow.Parent = shell
+
+	local curLayout = Instance.new("UIListLayout")
+	curLayout.FillDirection = Enum.FillDirection.Horizontal
+	curLayout.Padding = UDim.new(0, 10)
+	curLayout.Parent = curRow
+
+	local curDefs = {
+		{ key = "gems", title = "Gems", icon = "i_gem", fb = "◆", valColor = Color3.fromRGB(72, 238, 255), fbColor = Color3.fromRGB(72, 238, 255) },
+		{ key = "ore", title = "Ore", icon = "h_ore", fb = "◈", valColor = Color3.fromRGB(115, 224, 255), fbColor = Color3.fromRGB(178, 120, 255) },
+		{ key = "crestTokens", title = "Crest Tokens", icon = "crest_token", fb = "★", valColor = Color3.fromRGB(255, 214, 78), fbColor = Color3.fromRGB(255, 214, 78) },
+	}
+	for _, cd in ipairs(curDefs) do
+		local cCard = Instance.new("Frame")
+		cCard.Size = UDim2.new(1 / 3, -7, 1, 0)
+		cCard.ZIndex = 12
+		stylePanel(cCard, Color3.fromRGB(21, 11, 48), Color3.fromRGB(128, 72, 255), 10, 1.6)
+		cCard.Parent = curRow
+
+		makeGameIcon(cd.icon, cCard, 34, UDim2.new(0, 12, 0.5, 0), 14, cd.fb, cd.fbColor)
+
+		local tLbl = Instance.new("TextLabel")
+		tLbl.Size = UDim2.new(1, -92, 0, 15)
+		tLbl.Position = UDim2.fromOffset(54, 7)
+		tLbl.BackgroundTransparency = 1
+		tLbl.Font = Enum.Font.GothamBold
+		tLbl.TextSize = 11
+		tLbl.TextColor3 = Color3.fromRGB(210, 206, 240)
+		tLbl.TextXAlignment = Enum.TextXAlignment.Left
+		tLbl.Text = cd.title
+		tLbl.ZIndex = 14
+		tLbl.Parent = cCard
+
+		local vLbl = Instance.new("TextLabel")
+		vLbl.Size = UDim2.new(1, -92, 0, 24)
+		vLbl.Position = UDim2.fromOffset(54, 22)
+		vLbl.BackgroundTransparency = 1
+		vLbl.Font = Enum.Font.GothamBlack
+		vLbl.TextSize = 19
+		vLbl.TextColor3 = cd.valColor
+		vLbl.TextXAlignment = Enum.TextXAlignment.Left
+		vLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		vLbl.Text = "0"
+		vLbl.ZIndex = 14
+		vLbl.Parent = cCard
+		HUD.labels[cd.key] = vLbl
+
+		local plusBadge = Instance.new("TextLabel")
+		plusBadge.Size = UDim2.fromOffset(24, 24)
+		plusBadge.Position = UDim2.new(1, -34, 0.5, -12)
+		plusBadge.Font = Enum.Font.GothamBlack
+		plusBadge.TextSize = 15
+		plusBadge.TextColor3 = Color3.fromRGB(255, 255, 255)
+		plusBadge.Text = "+"
+		plusBadge.ZIndex = 14
+		stylePanel(plusBadge :: any, Color3.fromRGB(98, 42, 215), Color3.fromRGB(168, 120, 255), 6, 1)
+		plusBadge.Parent = cCard
+	end
+
+	-- Helper for Section Header + Container Panel
+	local function makeSection(order: number, height: number, title: string, iconName: string, fb: string, rightKey: string): (Frame, Frame)
+		local sec = Instance.new("Frame")
+		sec.Name = title .. "Section"
+		sec.LayoutOrder = order
+		sec.Size = UDim2.new(1, 0, 0, height)
+		sec.ZIndex = 11
+		stylePanel(sec, Color3.fromRGB(18, 9, 42), Color3.fromRGB(122, 66, 250), 10, 1.6)
+		sec.Parent = shell
+
+		local hdr = Instance.new("Frame")
+		hdr.Size = UDim2.new(1, -16, 0, 24)
+		hdr.Position = UDim2.fromOffset(8, 5)
+		hdr.BackgroundTransparency = 1
+		hdr.ZIndex = 12
+		hdr.Parent = sec
+
+		makeGameIcon(iconName, hdr, 18, UDim2.new(0, 2, 0.5, 0), 14, fb, Color3.fromRGB(220, 140, 255))
+
+		local titleL = Instance.new("TextLabel")
+		titleL.Size = UDim2.new(0.6, 0, 1, 0)
+		titleL.Position = UDim2.fromOffset(24, 0)
+		titleL.BackgroundTransparency = 1
+		titleL.Font = Enum.Font.GothamBlack
+		titleL.TextSize = 13
+		titleL.TextColor3 = Color3.fromRGB(246, 244, 255)
+		titleL.TextXAlignment = Enum.TextXAlignment.Left
+		titleL.Text = title
+		titleL.ZIndex = 14
+		titleL.Parent = hdr
+
+		local rPill = Instance.new("TextLabel")
+		rPill.Size = UDim2.fromOffset(104, 20)
+		rPill.Position = UDim2.new(1, -104, 0.5, -10)
+		rPill.Font = Enum.Font.GothamBold
+		rPill.TextSize = 10
+		rPill.TextColor3 = Color3.fromRGB(226, 212, 255)
+		rPill.Text = "Active"
+		rPill.ZIndex = 14
+		stylePanel(rPill :: any, Color3.fromRGB(56, 26, 128), Color3.fromRGB(145, 92, 255), 6, 1)
+		rPill.Parent = hdr
+		HUD.labels[rightKey] = rPill
+
+		local body = Instance.new("Frame")
+		body.Size = UDim2.new(1, -16, 1, -35)
+		body.Position = UDim2.fromOffset(8, 30)
+		body.BackgroundTransparency = 1
+		body.ZIndex = 12
+		body.Parent = sec
+
+		return sec, body
+	end
+
+	----------------------------------------------------------------------------
+	-- ROW 2: HEROES Section (4 Equipped Team Cards)
+	----------------------------------------------------------------------------
+	local _, heroBody = makeSection(3, 152, "HEROES", "i_star", "★", "heroesMeta")
+	local heroLayout = Instance.new("UIListLayout")
+	heroLayout.FillDirection = Enum.FillDirection.Horizontal
+	heroLayout.Padding = UDim.new(0, 8)
+	heroLayout.Parent = heroBody
+
+	local heroAccents = {
+		Color3.fromRGB(162, 76, 255),
+		Color3.fromRGB(68, 185, 255),
+		Color3.fromRGB(255, 136, 56),
+		Color3.fromRGB(82, 138, 255),
+	}
+
+	table.clear(HUD.heroCards)
+	for i = 1, 4 do
+		local hCard = Instance.new("Frame")
+		hCard.Size = UDim2.new(0.25, -6, 1, 0)
+		hCard.ZIndex = 13
+		local hStroke = stylePanel(hCard, Color3.fromRGB(15, 8, 36), heroAccents[i], 8, 1.5)
+		hCard.Parent = heroBody
+
+		local hGrad = Instance.new("UIGradient")
+		hGrad.Rotation = 90
+		hGrad.Color = ColorSequence.new(Color3.fromRGB(36, 18, 78), Color3.fromRGB(14, 8, 32))
+		hGrad.Parent = hCard
+
+		local hImg = Instance.new("ImageLabel")
+		hImg.Size = UDim2.new(1, -16, 0, 62)
+		hImg.Position = UDim2.fromOffset(8, 4)
+		hImg.BackgroundTransparency = 1
+		hImg.ScaleType = Enum.ScaleType.Fit
+		hImg.ResampleMode = Enum.ResamplerMode.Pixelated
+		hImg.ZIndex = 14
+		hImg.Parent = hCard
+
+		local hName = Instance.new("TextLabel")
+		hName.Size = UDim2.new(1, -10, 0, 14)
+		hName.Position = UDim2.fromOffset(5, 65)
+		hName.BackgroundTransparency = 1
+		hName.Font = Enum.Font.GothamBold
+		hName.TextSize = 10
+		hName.TextColor3 = Color3.fromRGB(238, 236, 255)
+		hName.TextTruncate = Enum.TextTruncate.AtEnd
+		hName.Text = "-"
+		hName.ZIndex = 15
+		hName.Parent = hCard
+
+		local hLvl = Instance.new("TextLabel")
+		hLvl.Size = UDim2.new(1, -10, 0, 14)
+		hLvl.Position = UDim2.fromOffset(5, 79)
+		hLvl.BackgroundTransparency = 1
+		hLvl.Font = Enum.Font.GothamBlack
+		hLvl.TextSize = 11
+		hLvl.TextColor3 = Color3.fromRGB(255, 224, 118)
+		hLvl.Text = "Lv.0"
+		hLvl.ZIndex = 15
+		hLvl.Parent = hCard
+
+		local badgeFrame = Instance.new("Frame")
+		badgeFrame.Size = UDim2.new(0.76, 0, 0, 18)
+		badgeFrame.Position = UDim2.new(0.12, 0, 1, -22)
+		badgeFrame.ZIndex = 15
+		stylePanel(badgeFrame, Color3.fromRGB(24, 115, 74), Color3.fromRGB(72, 236, 152), 9, 1.1)
+		badgeFrame.Parent = hCard
+
+		local badgeLbl = Instance.new("TextLabel")
+		badgeLbl.Size = UDim2.fromScale(1, 1)
+		badgeLbl.BackgroundTransparency = 1
+		badgeLbl.Font = Enum.Font.GothamBold
+		badgeLbl.TextSize = 10
+		badgeLbl.TextColor3 = Color3.fromRGB(215, 255, 232)
+		badgeLbl.Text = "Equipped"
+		badgeLbl.ZIndex = 16
+		badgeLbl.Parent = badgeFrame
+
+		HUD.heroCards[i] = {
+			img = hImg,
+			name = hName,
+			lvl = hLvl,
+			badge = badgeLbl,
+			badgeFrame = badgeFrame,
+			stroke = hStroke,
+		}
+	end
+
+	----------------------------------------------------------------------------
+	-- ROW 3: PETS Section (Top 4 Owned / Equipped Pets)
+	----------------------------------------------------------------------------
+	local _, petBody = makeSection(4, 108, "PETS", "i_pet", "🐾", "petsMeta")
+	local petLayout = Instance.new("UIListLayout")
+	petLayout.FillDirection = Enum.FillDirection.Horizontal
+	petLayout.Padding = UDim.new(0, 8)
+	petLayout.Parent = petBody
+
+	table.clear(HUD.petCards)
+	for i = 1, 4 do
+		local pCard = Instance.new("Frame")
+		pCard.Size = UDim2.new(0.25, -6, 1, 0)
+		pCard.ZIndex = 13
+		stylePanel(pCard, Color3.fromRGB(20, 11, 46), Color3.fromRGB(110, 66, 224), 8, 1.3)
+		pCard.Parent = petBody
+
+		local pImg = Instance.new("ImageLabel")
+		pImg.Size = UDim2.fromOffset(52, 52)
+		pImg.Position = UDim2.new(0, 6, 0.5, -26)
+		pImg.BackgroundTransparency = 1
+		pImg.ScaleType = Enum.ScaleType.Fit
+		pImg.ResampleMode = Enum.ResamplerMode.Pixelated
+		pImg.ZIndex = 14
+		pImg.Parent = pCard
+
+		local pName = Instance.new("TextLabel")
+		pName.Size = UDim2.new(1, -66, 0, 26)
+		pName.Position = UDim2.fromOffset(62, 8)
+		pName.BackgroundTransparency = 1
+		pName.Font = Enum.Font.GothamBold
+		pName.TextSize = 11
+		pName.TextColor3 = Color3.fromRGB(246, 246, 255)
+		pName.TextXAlignment = Enum.TextXAlignment.Left
+		pName.TextYAlignment = Enum.TextYAlignment.Top
+		pName.TextWrapped = true
+		pName.TextTruncate = Enum.TextTruncate.AtEnd
+		pName.Text = "Empty"
+		pName.ZIndex = 14
+		pName.Parent = pCard
+
+		local pMeta = Instance.new("TextLabel")
+		pMeta.Size = UDim2.new(1, -66, 0, 14)
+		pMeta.Position = UDim2.fromOffset(62, 36)
+		pMeta.BackgroundTransparency = 1
+		pMeta.Font = Enum.Font.GothamBold
+		pMeta.TextSize = 10
+		pMeta.TextColor3 = Color3.fromRGB(255, 214, 92)
+		pMeta.TextXAlignment = Enum.TextXAlignment.Left
+		pMeta.Text = "-"
+		pMeta.ZIndex = 14
+		pMeta.Parent = pCard
+
+		local pStatus = Instance.new("TextLabel")
+		pStatus.Size = UDim2.new(1, -66, 0, 14)
+		pStatus.Position = UDim2.fromOffset(62, 51)
+		pStatus.BackgroundTransparency = 1
+		pStatus.Font = Enum.Font.GothamBold
+		pStatus.TextSize = 10
+		pStatus.TextColor3 = Color3.fromRGB(78, 240, 150)
+		pStatus.TextXAlignment = Enum.TextXAlignment.Left
+		pStatus.Text = "-"
+		pStatus.ZIndex = 14
+		pStatus.Parent = pCard
+
+		HUD.petCards[i] = {
+			img = pImg,
+			name = pName,
+			meta = pMeta,
+			status = pStatus,
+		}
+	end
+
+	----------------------------------------------------------------------------
+	-- ROW 4: INVENTORY Section (Beast Eggs | Crest Tokens | Gear)
+	----------------------------------------------------------------------------
+	local _, invBody = makeSection(5, 88, "INVENTORY", "i_bag", "🎒", "invMeta")
+	local invLayout = Instance.new("UIListLayout")
+	invLayout.FillDirection = Enum.FillDirection.Horizontal
+	invLayout.Padding = UDim.new(0, 8)
+	invLayout.Parent = invBody
+
+	local invDefs = {
+		{ key = "invEggs", title = "Beast Eggs", icon = "begg_0", fb = "🥚", fbColor = Color3.fromRGB(255, 218, 145) },
+		{ key = "invCrests", title = "Crest Tokens", icon = "crest_token", fb = "★", fbColor = Color3.fromRGB(255, 214, 78) },
+		{ key = "invGear", title = "Gear", icon = "i_gear", fb = "⚙", fbColor = Color3.fromRGB(185, 200, 235) },
+	}
+	for _, iv in ipairs(invDefs) do
+		local iCard = Instance.new("Frame")
+		iCard.Size = UDim2.new(1 / 3, -6, 1, 0)
+		iCard.ZIndex = 13
+		stylePanel(iCard, Color3.fromRGB(20, 11, 46), Color3.fromRGB(110, 66, 224), 8, 1.3)
+		iCard.Parent = invBody
+
+		makeGameIcon(iv.icon, iCard, 34, UDim2.new(0, 12, 0.5, 0), 14, iv.fb, iv.fbColor)
+
+		local iTitle = Instance.new("TextLabel")
+		iTitle.Size = UDim2.new(1, -110, 1, 0)
+		iTitle.Position = UDim2.fromOffset(54, 0)
+		iTitle.BackgroundTransparency = 1
+		iTitle.Font = Enum.Font.GothamBold
+		iTitle.TextSize = 12
+		iTitle.TextColor3 = Color3.fromRGB(238, 238, 255)
+		iTitle.TextXAlignment = Enum.TextXAlignment.Left
+		iTitle.Text = iv.title
+		iTitle.ZIndex = 14
+		iTitle.Parent = iCard
+
+		local iVal = Instance.new("TextLabel")
+		iVal.Size = UDim2.fromOffset(72, 24)
+		iVal.Position = UDim2.new(1, -82, 0.5, -12)
+		iVal.BackgroundTransparency = 1
+		iVal.Font = Enum.Font.GothamBlack
+		iVal.TextSize = 15
+		iVal.TextColor3 = Color3.fromRGB(240, 245, 255)
+		iVal.TextXAlignment = Enum.TextXAlignment.Right
+		iVal.Text = "x0"
+		iVal.ZIndex = 14
+		iVal.Parent = iCard
+		HUD.labels[iv.key] = iVal
+	end
+
+	----------------------------------------------------------------------------
+	-- ROW 5: Bottom Bar (AWAKENING Progress Left + Online Status Pill Right)
+	----------------------------------------------------------------------------
+	local botRow = Instance.new("Frame")
+	botRow.Name = "BottomRow"
+	botRow.LayoutOrder = 6
+	botRow.Size = UDim2.new(1, 0, 0, 44)
+	botRow.BackgroundTransparency = 1
+	botRow.ZIndex = 11
+	botRow.Parent = shell
+
+	-- Awakening Progress Card (Left 66%)
+	local awakCard = Instance.new("Frame")
+	awakCard.Size = UDim2.new(0.66, -8, 1, 0)
+	awakCard.Position = UDim2.fromOffset(0, 0)
+	awakCard.ZIndex = 12
+	stylePanel(awakCard, Color3.fromRGB(20, 11, 46), Color3.fromRGB(132, 74, 255), 10, 1.6)
+	awakCard.Parent = botRow
+
+	makeGameIcon("i_fire", awakCard, 20, UDim2.new(0, 10, 0.5, 0), 14, "🔥", Color3.fromRGB(220, 110, 255))
+
+	local awakTitle = Instance.new("TextLabel")
+	awakTitle.Size = UDim2.fromOffset(92, 20)
+	awakTitle.Position = UDim2.new(0, 34, 0.5, -10)
+	awakTitle.BackgroundTransparency = 1
+	awakTitle.Font = Enum.Font.GothamBlack
+	awakTitle.TextSize = 12
+	awakTitle.TextColor3 = Color3.fromRGB(246, 244, 255)
+	awakTitle.TextXAlignment = Enum.TextXAlignment.Left
+	awakTitle.Text = "AWAKENING"
+	awakTitle.ZIndex = 14
+	awakTitle.Parent = awakCard
+
+	local awakTrack = Instance.new("Frame")
+	awakTrack.Size = UDim2.new(1, -286, 0, 12)
+	awakTrack.Position = UDim2.new(0, 130, 0.5, -6)
+	awakTrack.ZIndex = 13
+	stylePanel(awakTrack, Color3.fromRGB(36, 18, 76), Color3.fromRGB(110, 62, 205), 6, 1)
+	awakTrack.Parent = awakCard
+
+	local awakFill = Instance.new("Frame")
+	awakFill.Size = UDim2.fromScale(0, 1)
+	awakFill.BackgroundColor3 = Color3.fromRGB(185, 88, 255)
+	awakFill.BorderSizePixel = 0
+	awakFill.ZIndex = 14
+	local awakCorner = Instance.new("UICorner")
+	awakCorner.CornerRadius = UDim.new(0, 6)
+	awakCorner.Parent = awakFill
+	local awakGrad = Instance.new("UIGradient")
+	awakGrad.Color = ColorSequence.new(Color3.fromRGB(135, 62, 255), Color3.fromRGB(224, 112, 255))
+	awakGrad.Parent = awakFill
+	awakFill.Parent = awakTrack
+	HUD.bars.awakening = awakFill
+
+	local awakLbl = Instance.new("TextLabel")
+	awakLbl.Size = UDim2.fromOffset(146, 20)
+	awakLbl.Position = UDim2.new(1, -152, 0.5, -10)
+	awakLbl.BackgroundTransparency = 1
+	awakLbl.Font = Enum.Font.GothamBold
+	awakLbl.TextSize = 11
+	awakLbl.TextColor3 = Color3.fromRGB(230, 224, 255)
+	awakLbl.TextXAlignment = Enum.TextXAlignment.Right
+	awakLbl.Text = "Awakening Progress : 0%"
+	awakLbl.ZIndex = 14
+	awakLbl.Parent = awakCard
+	HUD.labels.awakeningPct = awakLbl
+
+	-- Live Online Status Pill (Right 34%)
+	local statusCard = Instance.new("Frame")
+	statusCard.Size = UDim2.new(0.34, 0, 1, 0)
+	statusCard.Position = UDim2.new(0.66, 0, 0, 0)
+	statusCard.ZIndex = 12
+	HUD.statusStroke = stylePanel(statusCard, Color3.fromRGB(18, 28, 44), Color3.fromRGB(72, 236, 148), 10, 1.6)
+	statusCard.Parent = botRow
+
+	local statusDot = Instance.new("Frame")
+	statusDot.Size = UDim2.fromOffset(12, 12)
+	statusDot.Position = UDim2.new(0, 14, 0.5, -6)
+	statusDot.BackgroundColor3 = Color3.fromRGB(64, 255, 138)
+	statusDot.BorderSizePixel = 0
+	statusDot.ZIndex = 14
+	local dotCorner = Instance.new("UICorner")
+	dotCorner.CornerRadius = UDim.new(1, 0)
+	dotCorner.Parent = statusDot
+	statusDot.Parent = statusCard
+	HUD.statusDot = statusDot
+
+	local statusMain = Instance.new("TextLabel")
+	statusMain.Size = UDim2.new(1, -40, 0, 18)
+	statusMain.Position = UDim2.fromOffset(34, 5)
+	statusMain.BackgroundTransparency = 1
+	statusMain.Font = Enum.Font.GothamBlack
+	statusMain.TextSize = 12
+	statusMain.TextColor3 = Color3.fromRGB(110, 255, 168)
+	statusMain.TextXAlignment = Enum.TextXAlignment.Left
+	statusMain.TextTruncate = Enum.TextTruncate.AtEnd
+	statusMain.Text = "Auto Farm • Online"
+	statusMain.ZIndex = 14
+	statusMain.Parent = statusCard
+	HUD.labels.statusMain = statusMain
+
+	local statusSub = Instance.new("TextLabel")
+	statusSub.Size = UDim2.new(1, -40, 0, 14)
+	statusSub.Position = UDim2.fromOffset(34, 23)
+	statusSub.BackgroundTransparency = 1
+	statusSub.Font = Enum.Font.GothamMedium
+	statusSub.TextSize = 10
+	statusSub.TextColor3 = Color3.fromRGB(182, 204, 224)
+	statusSub.TextXAlignment = Enum.TextXAlignment.Left
+	statusSub.TextTruncate = Enum.TextTruncate.AtEnd
+	statusSub.Text = "Up 00:00:00 | Clr 0 | Roll 0"
+	statusSub.ZIndex = 14
+	statusSub.Parent = statusCard
+	HUD.labels.statusSub = statusSub
+
+	gui.Parent = getGuiParent()
+	HUD.gui = gui
+	maid:Give(gui)
+end
+
+local function formatUptime(sec: number): string
+	local s = math.floor(sec)
+	local h = math.floor(s / 3600)
+	local m = math.floor((s % 3600) / 60)
+	local r = s % 60
+	return ("%02d:%02d:%02d"):format(h, m, r)
+end
+
+local function friendlyModeLabel(state: string, paused: boolean): string
+	if paused then
+		return "Paused • Idle"
+	end
+	if state == "RaidPush" or state == "InRaid" then
+		return "Auto Raid • Online"
+	elseif state == "StoryPush" or state == "InBattle" then
+		return "Auto Story • Online"
+	elseif state == "Infinite" then
+		return "Auto Infinite • Online"
+	elseif state == "Halted" then
+		return "Halted • Offline"
+	end
+	return state .. " • Online"
+end
+
+function HUD.Refresh(data: { [string]: any }?, paused: boolean)
+	if not HUD.gui then
+		return
+	end
+	local now = os.clock()
+	if now - HUD.lastRenderAt < Config.HUD.updateInterval then
+		return
+	end
+	HUD.lastRenderAt = now
+
+	local modeText = friendlyModeLabel(GameState.status.state, paused)
+	setLabelText("statusMain", modeText)
+	setLabelText(
+		"statusSub",
+		("Up %s | Clr %d | Roll %d"):format(
+			formatUptime(now - GameState.startedAt),
+			GameState.stats.clears,
+			GameState.stats.rolls
+		)
+	)
+	if HUD.showBtn then
+		local showText = "+ Show UI  •  " .. modeText
+		if HUD.showBtn.Text ~= showText then
+			HUD.showBtn.Text = showText
+		end
+	end
+	if HUD.statusDot and HUD.statusStroke then
+		local dotCol = paused and Color3.fromRGB(255, 196, 68) or Color3.fromRGB(64, 255, 138)
+		HUD.statusDot.BackgroundColor3 = dotCol
+		HUD.statusStroke.Color = dotCol
+	end
+
+	if not data or HUD.hidden then
+		return
+	end
+
+	-- Profile: Level, Story Stage, EXP Bar
+	local lv = math.max(1, tonumber(data.level) or 1)
+	local xp = math.max(0, tonumber(data.xp) or 0)
+	local xpNext = 100
+	if type(Meta.XpToNext) == "function" then
+		local okXp, v = pcall(Meta.XpToNext, lv)
+		if okXp and type(v) == "number" and v > 0 then
+			xpNext = v
+		end
+	else
+		xpNext = math.max(1, math.floor(60 * (lv ^ 1.45) + 40))
+	end
+	local expFrac = math.clamp(xp / xpNext, 0, 1)
+	local expPct = math.floor(expFrac * 100 + 0.5)
+
+	setLabelText("playerLevel", "Level : " .. tostring(lv))
+	setLabelText("storyStage", "Story Stage : " .. GameState.status.stageSummary)
+	setLabelText("expPct", ("EXP %d%%"):format(expPct))
+	if HUD.bars.exp then
+		HUD.bars.exp.Size = UDim2.fromScale(expFrac, 1)
+	end
+
+	-- Currencies
+	local gems = tonumber(data.gems) or 0
+	local ore = tonumber(data.ore) or 0
+	local tokens = tonumber(data.crestTokens) or 0
+	setLabelText("gems", formatComma(gems))
+	setLabelText("ore", formatComma(ore))
+	setLabelText("crestTokens", formatComma(tokens))
+
+	-- Heroes (4 Active Team Slots + Lead Avatar + Side Wings + Awakening Progress)
+	local team = type(data.team) == "table" and data.team or {}
+	local ownedMap = type(data.owned) == "table" and data.owned or {}
+	local lvMap = type(data.lv) == "table" and data.lv or {}
+	local evoMap = type(data.evo) == "table" and data.evo or {}
+
+	local ownedCount = 0
+	for _ in pairs(ownedMap) do
+		ownedCount += 1
+	end
+	setLabelText("heroesMeta", ("%d Owned >"):format(ownedCount))
+
+	local activeCount = 0
+	local awakenedCount = 0
+	for i = 1, 4 do
+		local card = HUD.heroCards[i]
+		local charKey = type(team[i]) == "string" and team[i] or nil
+		local isEvo = charKey ~= nil and evoMap[charKey] == true
+		if charKey and charKey ~= "" then
+			activeCount += 1
+			if isEvo then
+				awakenedCount += 1
+			end
+			local def = Defs.Chars and Defs.Chars[charKey]
+			local displayName = (type(def) == "table" and type(def.name) == "string") and def.name or charKey
+			local uLv = tonumber(lvMap[charKey]) or 1
+			local uPlus = tonumber(ownedMap[charKey]) or 0
+			applyHeroSprite(card.img, "hero_" .. i, charKey, isEvo)
+			if card.name.Text ~= displayName then
+				card.name.Text = displayName
+			end
+			local lvlStr = ("Lv.%d  +%d"):format(uLv, uPlus)
+			if card.lvl.Text ~= lvlStr then
+				card.lvl.Text = lvlStr
+			end
+			if card.badge.Text ~= "Equipped" then
+				card.badge.Text = "Equipped"
+				card.badgeFrame.BackgroundColor3 = Color3.fromRGB(24, 115, 74)
+			end
+		else
+			applyHeroSprite(card.img, "hero_" .. i, nil, false)
+			if card.name.Text ~= "Empty" then
+				card.name.Text = "Empty"
+			end
+			if card.lvl.Text ~= "-" then
+				card.lvl.Text = "-"
+			end
+			if card.badge.Text ~= "Open" then
+				card.badge.Text = "Open"
+				card.badgeFrame.BackgroundColor3 = Color3.fromRGB(55, 42, 84)
+			end
+		end
+	end
+
+	local leadKey = type(team[1]) == "string" and team[1] or nil
+	local secondKey = type(team[2]) == "string" and team[2] or leadKey
+	applyHeroSprite(HUD.avatarImg, "avatar", leadKey, leadKey ~= nil and evoMap[leadKey] == true)
+	applyHeroSprite(HUD.wingLeftImg, "wing_l", leadKey, leadKey ~= nil and evoMap[leadKey] == true)
+	applyHeroSprite(HUD.wingRightImg, "wing_r", secondKey, secondKey ~= nil and evoMap[secondKey] == true)
+
+	local awakFrac = activeCount > 0 and (awakenedCount / activeCount) or 0
+	local awakPct = math.floor(awakFrac * 100 + 0.5)
+	setLabelText("awakeningPct", ("Awakening Progress : %d%%"):format(awakPct))
+	if HUD.bars.awakening then
+		HUD.bars.awakening.Size = UDim2.fromScale(awakFrac, 1)
+	end
+
+	-- Pets (Top 4 Best Pets by scorePet; data.petBag is a dict keyed by petId)
+	local petBag = type(data.petBag) == "table" and data.petBag or {}
+	local eqPetId = type(data.petId) == "string" and data.petId or ""
+
+	local petTotal = 0
+	local sortedPets: { { id: string, p: { [string]: any }, eq: boolean, sc: number } } = {}
+	for petKeyId, p in pairs(petBag) do
+		if type(p) == "table" and type(p.k) == "string" then
+			petTotal += 1
+			local pid = (type(p.id) == "string" and p.id) or tostring(petKeyId)
+			local isEq = (eqPetId ~= "" and pid == eqPetId)
+			local sc = type(scorePet) == "function" and scorePet(p) or 0
+			table.insert(sortedPets, { id = pid, p = p, eq = isEq, sc = sc })
+		end
+	end
+	setLabelText("petsMeta", ("%d Owned >"):format(petTotal))
+
+	table.sort(sortedPets, function(a, b)
+		if a.sc ~= b.sc then
+			return a.sc > b.sc
+		end
+		if a.eq ~= b.eq then
+			return a.eq
+		end
+		return a.id < b.id
+	end)
+
+	for i = 1, 4 do
+		local card = HUD.petCards[i]
+		local entry = sortedPets[i]
+		if entry then
+			local p = entry.p
+			local pDef = nil
+			if type(Pets.Def) == "function" then
+				local okDef, d = pcall(Pets.Def, p.k)
+				if okDef and type(d) == "table" then
+					pDef = d
+				end
+			elseif type(Pets.ByKey) == "table" then
+				pDef = Pets.ByKey[p.k]
+			end
+			local pName = (type(pDef) == "table" and type(pDef.name) == "string") and pDef.name or p.k
+			local okG, gObj = pcall(Pets.Grade, p)
+			local gId = (okG and type(gObj) == "table" and type(gObj.id) == "string") and gObj.id or "?"
+			local st = tonumber(p.st) or 0
+			applyPetSprite(card.img, "pet_" .. i, p)
+			if card.name.Text ~= pName then
+				card.name.Text = pName
+			end
+			local metaStr = st > 0 and ("★%d [%s]"):format(st, gId) or ("[%s]"):format(gId)
+			if card.meta.Text ~= metaStr then
+				card.meta.Text = metaStr
+			end
+			local stText = entry.eq and "Equipped" or "Owned"
+			if card.status.Text ~= stText then
+				card.status.Text = stText
+				card.status.TextColor3 = entry.eq and Color3.fromRGB(72, 245, 255) or Color3.fromRGB(78, 240, 150)
+			end
+		else
+			applyPetSprite(card.img, "pet_" .. i, nil)
+			if card.name.Text ~= "Empty" then
+				card.name.Text = "Empty"
+			end
+			if card.meta.Text ~= "-" then
+				card.meta.Text = "-"
+			end
+			if card.status.Text ~= "-" then
+				card.status.Text = "-"
+			end
+		end
+	end
+
+	-- Inventory (Beast/Pet Eggs, Crest Tokens, Gear Count; data.gear is a dict)
+	local beastEggs = 0
+	if type(Pets.Eggs) == "function" then
+		local okB, b = pcall(Pets.Eggs, data, "beast")
+		local okE, e = pcall(Pets.Eggs, data, "egg")
+		beastEggs = ((okB and tonumber(b)) or 0) + ((okE and tonumber(e)) or 0)
+	end
+	local gearList = type(data.gear) == "table" and data.gear or {}
+	local gearCount = 0
+	local plus10Count = 0
+	for _, g in pairs(gearList) do
+		if type(g) == "table" then
+			gearCount += 1
+			if ((tonumber(g.lv) or 0) + (tonumber(g.brk) or 0)) >= 10 then
+				plus10Count += 1
+			end
+		end
+	end
+	setLabelText("invMeta", ("+10 Gear: %d"):format(plus10Count))
+	setLabelText("invEggs", "x" .. formatComma(beastEggs))
+	setLabelText("invCrests", "x" .. formatComma(tokens))
+	setLabelText("invGear", "x" .. formatComma(gearCount))
+end
+
+--------------------------------------------------------------------------------
+-- 8. Runner (Priority State Machine Execution)
+--------------------------------------------------------------------------------
+local Runner = {}
+local maid = Maid.new()
+local active = false
+local paused = false
+local runId = 0
+local consecutiveFailures = 0
+
+local appliedSettingAt: { [string]: number } = {}
+
+local function ensureGameSettings(data: { [string]: any })
+	local now = os.clock()
+	local retryCooldown = 15
+
+	if Config.Settings.autoSpecial and data.auto == false and (now - (appliedSettingAt.auto or 0) >= retryCooldown) then
+		appliedSettingAt.auto = now
+		GameBridge.Fire("Setting", "auto", true)
+	end
+	if Config.Settings.maxSpeed and type(Defs.MaxSpeed) == "function" then
+		local okMax, maxSpd = pcall(Defs.MaxSpeed, data)
+		if okMax and type(maxSpd) == "number" and (tonumber(data.speed) or 1) < maxSpd and (now - (appliedSettingAt.speed or 0) >= retryCooldown) then
+			appliedSettingAt.speed = now
+			GameBridge.Fire("Setting", "speed", maxSpd)
+		end
+	end
+	if Config.Settings.storyAuto and data.storyAuto ~= true and (now - (appliedSettingAt.storyAuto or 0) >= retryCooldown) then
+		appliedSettingAt.storyAuto = now
+		GameBridge.Fire("Setting", "storyAuto", true)
+	end
+	if Config.Settings.lowFx and type(data.opts) == "table" and data.opts.fx ~= 2 and (now - (appliedSettingAt.fx or 0) >= retryCooldown) then
+		appliedSettingAt.fx = now
+		GameBridge.Fire("Setting", "opt", { "fx", 2 })
+	end
+	if Config.Raid.enabled and Config.Raid.raidAuto and data.raidAuto ~= true and (now - (appliedSettingAt.raidAuto or 0) >= retryCooldown) then
+		appliedSettingAt.raidAuto = now
+		GameBridge.Fire("Setting", "raidAuto", true)
+	end
+	if Config.Gear.enabled and Config.Gear.syncGameAutoKeep and (now - (appliedSettingAt.autokeep or 0) >= 30) then
+		local ak = type(data.autoKeep) == "table" and data.autoKeep or nil
+		local legStr = ak and tostring(ak.legendary or "") or "SABCD"
+		local mytStr = ak and tostring(ak.mythic or "") or "SABCD"
+		-- If in-game Auto-Keep is dropping any B/C/D Legendary or Mythic tier, update it to keep all S/A/B/C/D
+		local needsUpdate = (ak ~= nil) and (
+			(legStr ~= "" and legStr ~= "SABCD")
+			or (legStr == "")
+			or (mytStr ~= "" and mytStr ~= "SABCD")
+		)
+		if needsUpdate then
+			appliedSettingAt.autokeep = now
+			local desired = {
+				common = "",
+				epic = "",
+				legendary = "SABCD",
+				mythic = "SABCD",
+			}
+			local okAK, resAK = GameBridge.Invoke("Gear", "autokeep", desired)
+			if okAK and type(resAK) == "table" and resAK.ok and type(Meta.AutoKeep) == "function" then
+				local okNorm, norm = pcall(Meta.AutoKeep, desired)
+				if okNorm then
+					data.autoKeep = norm
+				end
+			end
+		end
+	end
+	if Config.Performance.enabled and Config.Performance.skipSummonAnim and (now - (appliedSettingAt.autoskip or 0) >= retryCooldown) then
+		local opts = type(data.opts) == "table" and data.opts or nil
+		local needSkip = not opts or opts.skipSummon ~= true
+		local needHide = not opts or opts.hideSummon ~= true
+		if needSkip or needHide then
+			appliedSettingAt.autoskip = now
+			data.opts = data.opts or {}
+			if needSkip then
+				data.opts.skipSummon = true
+				GameBridge.Fire("Setting", "opt", { "skipSummon", true })
+			end
+			if needHide then
+				data.opts.hideSummon = true
+				GameBridge.Fire("Setting", "opt", { "hideSummon", true })
+			end
+			if type(GameUI.RefreshAutoSkip) == "function" then
+				pcall(GameUI.RefreshAutoSkip)
+			end
+		end
+	end
+	if Config.Performance.enabled then
+		local targetFps = tonumber(Config.Performance.lockFps)
+		if targetFps and targetFps > 0 and type(setfpscap) == "function" and (now - (appliedSettingAt.lockFps or 0) >= 2) then
+			appliedSettingAt.lockFps = now
+			pcall(setfpscap, math.floor(targetFps))
+			env._APL_FpsLocked = true
+		end
+	end
+	if Config.Settings.autoCloseRewards then
+		RewardCloser.Sweep(maid)
+	end
+end
+
+local function pickAdaptiveRaidDiff(data: { [string]: any }, bossKey: string): number
+	local maxD = math.clamp(tonumber(Config.Raid.maxDiff) or 3, 1, #(Raid.Diffs or { 1, 2, 3 }))
+	if not Config.Raid.adaptiveDifficulty then
+		return maxD
+	end
+
+	local power = getTeamPowerSafe(data)
+	local ratio = tonumber(Config.Raid.powerSafetyRatio) or 0.95
+
+	-- Pick highest difficulty up to maxD that team power qualifies for
+	local chosenDiff = 1
+	for d = maxD, 1, -1 do
+		local diffInfo = Raid.Diffs and Raid.Diffs[d]
+		local rec = (type(diffInfo) == "table" and tonumber(diffInfo.rec)) or 0
+		if power >= rec * ratio then
+			chosenDiff = d
+			break
+		end
+	end
+
+	-- Strictly obey step-down cap from losses; never step back up unless team power grew >= +10%
+	local safeCap = GameState.raidAdaptive.maxSafeDiff[bossKey]
+	if safeCap and chosenDiff > safeCap then
+		local prevPow = GameState.raidAdaptive.lastPowerAtStepDown[bossKey] or 0
+		local downAt = GameState.raidAdaptive.stepDownAt[bossKey] or 0
+		local growth = tonumber(Config.Raid.stepUpPowerGrowth) or 1.10
+		local nextInfo = Raid.Diffs and Raid.Diffs[safeCap + 1]
+		local nextRec = (type(nextInfo) == "table" and tonumber(nextInfo.rec)) or math.huge
+		if prevPow > 0 and (os.clock() - downAt >= 60) and power >= nextRec and power >= prevPow * growth then
+			GameState.raidAdaptive.maxSafeDiff[bossKey] = safeCap + 1
+			chosenDiff = safeCap + 1
+		else
+			chosenDiff = safeCap
+		end
+	end
+
+	return math.clamp(chosenDiff, 1, maxD)
+end
+
+local function canTryRaidNormal(data: { [string]: any }): boolean
+	local power = getTeamPowerSafe(data)
+	local normalRec = (Raid.Diffs and Raid.Diffs[1] and tonumber(Raid.Diffs[1].rec)) or 20000
+	-- If team power is well below Normal Raid recommendation, farm Story/Infinite first
+	if power < normalRec * 0.85 then
+		return false
+	end
+	if os.clock() < GameState.fallback.raidNormalFailedUntil then
+		local prevPow = GameState.fallback.raidNormalFailedPower
+		if prevPow > 0 and power > prevPow * 1.15 then
+			GameState.fallback.raidNormalFailedUntil = 0
+			return true
+		end
+		return false
+	end
+	return true
+end
+
+local function canTryStory(data: { [string]: any }): boolean
+	if os.clock() < GameState.fallback.storyFailedUntil then
+		local power = getTeamPowerSafe(data)
+		local prevPow = GameState.fallback.storyFailedPower
+		if prevPow > 0 and power > prevPow * 1.15 then
+			GameState.fallback.storyFailedUntil = 0
+			return true
+		end
+		return false
+	end
+	return true
+end
+
+-- Determines which Gear progression target (Tier A -> Tier S) to farm for the active team's roles
+local function findGearProgressionTarget(data: { [string]: any }, team: { string }): { [string]: any }?
+	if not Config.Raid.gearProgression or #team == 0 then
+		return nil
+	end
+
+	local gearBag = type(data.gear) == "table" and data.gear or {}
+	local equipMap = type(data.equip) == "table" and data.equip or {}
+	local tierMap = type(Config.Gear.tierBonus) == "table" and Config.Gear.tierBonus or {}
+	local gearSlots = tonumber(Meta.GearSlots) or 2
+	local power = getTeamPowerSafe(data)
+	local normalRec = (Raid.Diffs and Raid.Diffs[1] and tonumber(Raid.Diffs[1].rec)) or 20000
+
+	local needA: { [string]: boolean } = {}
+	local needS: { [string]: boolean } = {}
+	local dmgHasMaw = false
+
+	for _, charKey in ipairs(team) do
+		local role = getFighterGearRole(charKey)
+		local slots = type(equipMap[charKey]) == "table" and equipMap[charKey] or {}
+		local countA, countS = 0, 0
+		for s = 1, gearSlots do
+			local gid = slots[s]
+			local gObj = type(gid) == "string" and gearBag[gid] or nil
+			if gObj and getGearRole(gObj) == role then
+				local tb = tonumber(tierMap[gObj.t]) or 0
+				if tb >= 18000 then
+					countA += 1
+				end
+				if tb >= 30000 then
+					countS += 1
+				end
+				if role == "damage" and gObj.t == "eq_rd_maw" then
+					dmgHasMaw = true
+				end
+			end
+		end
+		if countA < gearSlots then
+			needA[role] = true
+		end
+		if countS < gearSlots then
+			needS[role] = true
+		end
+	end
+
+	local function isStoryStageOpen(stageId: number): boolean
+		local okP, prog = pcall(Story.Prog, data, 1)
+		if okP and type(prog) == "table" then
+			local okU, open = pcall(Story.Unlocked, prog, stageId)
+			if okU and open == true then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Raid is strictly locked to Gun Devil (raid_gun); Story stages are used normally when unlocked for Story gear
+	local gunBoss = tostring(Config.Raid.bossKey or "raid_gun")
+
+	-- Stage 1: Fill Tier A+ (2 slots per active team member) first
+	if needA.damage then
+		if isStoryStageOpen(60) then
+			-- W2 Ch.12 Monster Village (Slime Lord's Katana — A-Tier Damage)
+			return { mode = "story", stage = 60, diff = 1, label = "GEAR-A DMG (Story W2 Ch.12)" }
+		elseif power < normalRec * 0.7 then
+			return { mode = "story", stage = 10, diff = 1, label = "GEAR-A Story (power < 14k)" }
+		end
+		return { mode = "raid", bossKey = gunBoss, label = "GEAR-A DMG (raid_gun)" }
+	end
+	if needA.support then
+		if power < normalRec * 0.7 then
+			-- W1 Ch.2 Dungeon Gate (High Shaman Crown — A-Tier Support)
+			return { mode = "story", stage = 10, diff = 1, label = "GEAR-A SUP (Story Ch.2)" }
+		end
+		-- Gun Devil drops Gun Devil Heart (A-Tier Support)
+		return { mode = "raid", bossKey = gunBoss, label = "GEAR-A SUP (raid_gun)" }
+	end
+
+	-- Stage 2: Climb to Tier S (2 slots per active team member)
+	if needS.damage then
+		if dmgHasMaw then
+			-- Second S-Tier Damage slot via Story W2 (avoids same-name conflict with Gun Devil's Maw)
+			if isStoryStageOpen(65) then
+				return { mode = "story", stage = 65, diff = 1, label = "GEAR-S DMG (Story W2 Ch.13)" }
+			elseif isStoryStageOpen(55) then
+				return { mode = "story", stage = 55, diff = 1, label = "GEAR-S DMG (Story W2 Ch.11)" }
+			elseif isStoryStageOpen(50) then
+				return { mode = "story", stage = 50, diff = 1, label = "GEAR-S DMG (Story W2 Ch.10)" }
+			end
+		end
+		-- Gun Devil drops Gun Devil's Maw (S-Tier Damage)
+		return { mode = "raid", bossKey = gunBoss, label = "GEAR-S DMG (raid_gun)" }
+	end
+
+	-- Stage 3: Endgame Gun Devil Raid ONLY (Adaptive NORMAL -> NIGHTMARE -> ABYSS)
+	return { mode = "raid", bossKey = gunBoss, label = "ENDGAME (raid_gun)" }
+end
+
+local function findAwakenMaterialPlan(data: { [string]: any }, team: { string }): { [string]: any }?
+	if not Config.AwakenFarm.enabled then
+		return nil
+	end
+	local evoMap = type(data.evo) == "table" and data.evo or {}
+	local medalsMap = type(data.medals) == "table" and data.medals or {}
+	local ownedMap = type(data.owned) == "table" and data.owned or {}
+	local ore = tonumber(data.ore) or 0
+
+	-- Check active team first, then any owned forceUnits
+	local candidates: { string } = {}
+	local seen: { [string]: boolean } = {}
+	for _, k in ipairs(team) do
+		if not seen[k] then
+			seen[k] = true
+			table.insert(candidates, k)
+		end
+	end
+	if type(Config.MetaTeam.forceUnits) == "table" then
+		for _, k in ipairs(Config.MetaTeam.forceUnits) do
+			if type(k) == "string" and ownedMap[k] ~= nil and not seen[k] then
+				seen[k] = true
+				table.insert(candidates, k)
+			end
+		end
+	end
+
+	for _, charKey in ipairs(candidates) do
+		local def = Defs.Chars and Defs.Chars[charKey]
+		if def and def.evolved and evoMap[charKey] ~= true and ownedMap[charKey] ~= nil then
+			local okReq, req = pcall(Defs.AwakenReq, charKey)
+			if okReq and type(req) == "table" and (tonumber(req.medal) or 0) > 0 then
+				local haveMedal = tonumber(medalsMap[charKey]) or 0
+				if haveMedal < (tonumber(req.medal) or 1) then
+					local okCost, oreCost = pcall(Defs.MedalCraftCost, charKey)
+					if okCost and type(oreCost) == "number" and oreCost > 0 then
+						if ore >= oreCost then
+							return { kind = "craftmedal", charKey = charKey, oreCost = oreCost }
+						else
+							return { kind = "farm_ore", charKey = charKey, needOre = oreCost }
+						end
+					end
+					local okBoss, bossKey = pcall(Defs.MedalBoss, charKey)
+					if okBoss and type(bossKey) == "string" and bossKey ~= "" then
+						return { kind = "farm_raid_boss", charKey = charKey, bossKey = bossKey }
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolean
+	if not Config.PowerUp.enabled or #team == 0 then
+		return false
+	end
+
+	-- 1. Dupe level-up
+	if Config.PowerUp.autoDupes and type(data.dupes) == "table" then
+		for _, charKey in ipairs(team) do
+			if (tonumber(data.dupes[charKey]) or 0) > 0 then
+				GameState.status.state = "PowerUp"
+				GameState.status.action = "Dupe level-up: " .. charKey
+				local ok, res = GameBridge.Invoke("Level", "dupe", charKey)
+				if ok and type(res) == "table" and res.ok then
+					return true
+				end
+			end
+		end
+	end
+
+	-- 1.5. Auto-craft Awakening Medal with Ore when available
+	if Config.AwakenFarm.enabled and Config.AwakenFarm.autoCraftMedal then
+		local awkPlan = findAwakenMaterialPlan(data, team)
+		if awkPlan and awkPlan.kind == "craftmedal" then
+			GameState.status.state = "AwakenMat"
+			GameState.status.action = ("Craft Medal: %s (%d Ore)"):format(awkPlan.charKey, awkPlan.oreCost)
+			local ok, res = GameBridge.Invoke("Evolve", awkPlan.charKey, "craftmedal")
+			if ok and type(res) == "table" and res.ok then
+				return true
+			end
+		end
+	end
+
+	-- 2. Evolve if eligible
+	if Config.PowerUp.autoEvolve then
+		local evoMap = type(data.evo) == "table" and data.evo or {}
+		for _, charKey in ipairs(team) do
+			if evoMap[charKey] ~= true and Defs.Chars and Defs.Chars[charKey] and Defs.Chars[charKey].evolved then
+				local canEvo = false
+				if type(Defs.AwakenNeeds) == "function" then
+					local okN, needs = pcall(Defs.AwakenNeeds, data, charKey)
+					if okN and type(needs) == "table" and #needs > 0 then
+						canEvo = true
+						for _, req in ipairs(needs) do
+							if type(req) ~= "table" or req.ok ~= true then
+								canEvo = false
+								break
+							end
+						end
+					end
+				end
+				if canEvo then
+					GameState.status.state = "PowerUp"
+					GameState.status.action = "Evolving: " .. charKey
+					local ok, res = GameBridge.Invoke("Evolve", charKey)
+					if ok and type(res) == "table" and res.ok then
+						return true
+					end
+				end
+			end
+		end
+	end
+
+	-- 3. Scroll level-up
+	if Config.PowerUp.autoScrolls and type(data.scrolls) == "table" then
+		for _, scrollKind in ipairs({ "m", "l", "s" }) do
+			local count = tonumber(data.scrolls[scrollKind]) or 0
+			if count > 0 then
+				-- Pick lowest-level unit on active team
+				local targetKey = team[1]
+				local lowestLv = math.huge
+				local lvMap = type(data.lv) == "table" and data.lv or {}
+				for _, charKey in ipairs(team) do
+					local lv = tonumber(lvMap[charKey]) or 1
+					if lv < lowestLv then
+						lowestLv = lv
+						targetKey = charKey
+					end
+				end
+				GameState.status.state = "PowerUp"
+				GameState.status.action = ("Scroll (%s) -> %s"):format(scrollKind, targetKey)
+				local ok, res = GameBridge.Invoke("Level", "scroll", targetKey, scrollKind, math.min(count, 5))
+				if ok and type(res) == "table" and res.ok then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local function step(myRun: number)
+	local data = GameState.GetData()
+	if not data then
+		GameState.status.state = "Waiting"
+		GameState.status.action = "Waiting for UI.Data()..."
+		HUD.Refresh(nil, paused)
+		return
+	end
+
+	-- Update team summary for HUD
+	local optTeam, roleCounts, needsSwap = buildOptimalMetaTeam(data)
+	local activeTeam = (type(data.team) == "table" and #data.team > 0) and data.team or optTeam
+	GameState.status.teamSummary = #optTeam > 0 and table.concat(optTeam, " | ") or "-"
+
+	if paused then
+		HUD.Refresh(data, paused)
+		return
+	end
+
+	-- Priority 1: Tutorial (Fresh Account: tut=0 -> "pull" free 10x -> tut=1 -> "done" +500 gems -> tut=2)
+	local tutStep = tonumber(data.tut) or 2
+	if Config.Tutorial.enabled and tutStep < 2 then
+		GameState.status.state = "Tutorial"
+		if tutStep == 0 then
+			GameState.status.action = "Tutorial: claiming free 10x pull..."
+			HUD.Refresh(data, paused)
+			local okPull, resPull = GameBridge.Invoke("Tutorial", "pull")
+			if okPull and type(resPull) == "table" and (resPull.ok or resPull.used) then
+				data.tut = 1
+			end
+		end
+		if not active or runId ~= myRun then
+			return
+		end
+		GameState.status.action = "Tutorial: finishing & claiming gems..."
+		HUD.Refresh(data, paused)
+		local okDone, resDone = GameBridge.Invoke("Tutorial", "done")
+		if okDone and type(resDone) == "table" and resDone.ok then
+			data.tut = 2
+			pcall(TutorialUI.Skip)
+			pcall(TutorialUI.Go)
+		end
+		return
+	elseif Config.Tutorial.enabled and type(TutorialUI.Active) == "function" then
+		local okAct, isTutAct = pcall(TutorialUI.Active)
+		if okAct and isTutAct == true then
+			pcall(TutorialUI.Skip)
+			pcall(TutorialUI.Go)
+		end
+	end
+
+	-- Priority 2: Apply battle settings (non-blocking cooldown so server-rejected pass speed cannot stall loop)
+	ensureGameSettings(data)
+
+	-- Priority 3: Claim All Rewards (Daily, Quests, Achievements, Milestones)
+	if Config.Claim.enabled and (os.clock() - GameState.lastClaimAt >= Config.Runtime.claimInterval) then
+		GameState.lastClaimAt = os.clock()
+		local shouldClaim = true
+		if type(Meta.Claimable) == "function" then
+			local okC, hasAny = pcall(Meta.Claimable, data)
+			if okC and hasAny == false then
+				shouldClaim = false
+			end
+		end
+		if shouldClaim then
+			GameState.status.state = "Claim"
+			GameState.status.action = "Claiming all rewards..."
+			HUD.Refresh(data, paused)
+			GameBridge.Invoke("Claim", "all")
+			GameBridge.Invoke("Claim", "daily")
+			if not active or runId ~= myRun then
+				return
+			end
+		end
+	end
+
+	-- Priority 4: Sync 4-Role Meta Team (Damage / Tank / Healer / Support)
+	local swapCd = tonumber(Config.MetaTeam.teamSwapCooldown) or 3.0
+	if Config.MetaTeam.enabled and needsSwap and #optTeam > 0 and (os.clock() - GameState.lastTeamSwapAt >= swapCd) then
+		GameState.status.state = "MetaTeam"
+		GameState.status.action = "Updating squad: " .. table.concat(optTeam, ", ")
+		HUD.Refresh(data, paused)
+		if GameBridge.Fire("SetTeam", optTeam) then
+			GameState.lastTeamSwapAt = os.clock()
+			-- Mirror UI.lua local cache update so the next tick doesn't re-fire SetTeam and restart the wave
+			data.team = table.clone(optTeam)
+			if type(data.teams) == "table" then
+				data.teams[data.teamSlot or 1] = table.clone(optTeam)
+			end
+		end
+		return
+	end
+
+	-- Priority 4.5: Tier 1 = Raid (Gun Devil) -> Tier 2 = Latest Story -> Tier 3 = Infinite Mode (inf)
+	local awkMatPlan = findAwakenMaterialPlan(data, activeTeam)
+	local needMedalRaid = Config.AwakenFarm.enabled
+		and Config.AwakenFarm.autoFarmMedalBoss
+		and awkMatPlan ~= nil
+		and awkMatPlan.kind == "farm_raid_boss"
+
+	local raidViable = canTryRaidNormal(data)
+	local storyViable = canTryStory(data)
+	local gearProg = (not needMedalRaid and Config.Raid.enabled and raidViable) and findGearProgressionTarget(data, activeTeam) or nil
+	local wantRaid = (needMedalRaid and raidViable) or (Config.Raid.enabled and raidViable and (gearProg == nil or gearProg.mode == "raid"))
+
+	if wantRaid then
+		local bossKey = if needMedalRaid
+			then tostring(awkMatPlan.bossKey)
+			elseif gearProg and gearProg.bossKey then tostring(gearProg.bossKey)
+			else tostring(Config.Raid.bossKey or Raid.BossKey or "raid_gun")
+		local diffId = if needMedalRaid
+			then math.clamp(tonumber(Config.AwakenFarm.medalRaidDiffId) or 1, 1, #(Raid.Diffs or { 1, 2, 3 }))
+			else pickAdaptiveRaidDiff(data, bossKey)
+		local diffName = (Raid.Diffs and Raid.Diffs[diffId] and Raid.Diffs[diffId].name) or ("D" .. tostring(diffId))
+
+		if needMedalRaid then
+			GameState.status.stageSummary = ("MEDAL %s (%s)"):format(awkMatPlan.charKey, bossKey)
+		elseif gearProg and gearProg.label then
+			GameState.status.stageSummary = ("%s [%s]"):format(gearProg.label, diffName)
+		else
+			GameState.status.stageSummary = ("RAID %s (%s)"):format(bossKey, diffName)
+		end
+
+		local raidStalled = GameState.inRaid and GameState.lastBattleAt > 0 and (os.clock() - GameState.lastBattleAt > Config.Runtime.battleStallTimeout)
+		if raidStalled then
+			logWarn("Raid battle stalled — requesting Resync")
+			GameBridge.Fire("Resync")
+			GameState.inRaid = false
+		end
+
+		local wrongBoss = GameState.inRaid and GameState.currentRaidBoss ~= "" and GameState.currentRaidBoss ~= bossKey
+		local wrongDiff = GameState.inRaid and GameState.currentRaidDiff ~= diffId
+		if (not GameState.inRaid or wrongBoss or wrongDiff) and os.clock() >= GameState.cooldowns.raidUntil then
+			GameState.status.state = needMedalRaid and "AwakenMat" or "RaidFarm"
+			GameState.status.action = needMedalRaid
+				and ("Medal Boss %s for %s"):format(bossKey, awkMatPlan.charKey)
+				or ("Enter %s (%s)"):format(bossKey, diffName)
+			HUD.Refresh(data, paused)
+			-- Always leave any existing raid party/session before switching boss or difficulty
+			GameBridge.Invoke("Raid", "leave")
+			local okCreate, resCreate = GameBridge.Invoke("Raid", "create", diffId, bossKey)
+			if okCreate and type(resCreate) == "table" and resCreate.ok then
+				local okStart, resStart = GameBridge.Invoke("Raid", "start")
+				if okStart and type(resStart) == "table" and resStart.ok then
+					GameState.inRaid = true
+					GameState.currentRaidBoss = bossKey
+					GameState.currentRaidDiff = diffId
+					GameState.inStory = false
+					GameState.lastBattleAt = os.clock()
+					return
+				end
+			end
+			GameState.cooldowns.raidUntil = os.clock() + (tonumber(Config.Raid.retryCooldown) or 10)
+		end
+	elseif gearProg and gearProg.mode == "story" and storyViable and not GameState.inStory then
+		if GameState.inRaid then
+			GameBridge.Invoke("Raid", "leave")
+			GameState.inRaid = false
+		end
+		GameState.status.state = "GearStory"
+		GameState.status.stageSummary = gearProg.label
+		GameState.status.action = ("Story Ch.%d for Gear"):format(math.ceil((gearProg.stage or 10) / 5))
+		HUD.Refresh(data, paused)
+		local ok, res = GameBridge.Invoke("Story", "start", gearProg.stage or 10, gearProg.diff or 1)
+		if ok and type(res) == "table" and res.ok then
+			GameState.inStory = true
+			GameState.inRaid = false
+			GameState.lastBattleAt = os.clock()
+			return
+		end
+	elseif not raidViable and GameState.inRaid then
+		-- Leave failed Normal Raid so Tier 2 (Story) or Tier 3 (Infinite) can take over cleanly
+		GameBridge.Invoke("Raid", "leave")
+		GameState.inRaid = false
+	end
+
+	-- (Auto-Roll runs asynchronously in its own rapid background thread so Raid/PowerUp/Gear/Crest never block)
+
+	-- Priority 6: PowerUp Team (Dupes / Evolve / Scrolls)
+	if tryPowerUpTeam(data, activeTeam) then
+		HUD.Refresh(data, paused)
+		return
+	end
+
+	-- Priority 7: Auto-Gear (Equip Best + Lock +10 + Limit Break +10 + Upgrade +5 + Salvage excess/unlisted)
+	local gearAct = findBestGearAction(data, activeTeam)
+	if gearAct then
+		GameState.status.state = "AutoGear"
+		local gearSucceeded = false
+		if gearAct.kind == "equip" then
+			GameState.status.action = ("Equip %s -> %s[%d]"):format(gearAct.gearId, gearAct.charKey, gearAct.slot)
+			HUD.Refresh(data, paused)
+			if gearAct.unequipOwner and gearAct.unequipSlot then
+				GameBridge.Invoke("Gear", "unequip", gearAct.unequipOwner, gearAct.unequipSlot)
+			end
+			local ok, res = GameBridge.Invoke("Gear", "equip", gearAct.charKey, gearAct.slot, gearAct.gearId)
+			if ok and type(res) == "table" and res.ok then
+				gearSucceeded = true
+			end
+		elseif gearAct.kind == "lock" then
+			GameState.status.action = ("Lock +10 gear %s"):format(gearAct.gearId)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Gear", "lock", gearAct.gearId, true)
+			if ok and type(res) == "table" and res.ok then
+				gearSucceeded = true
+			end
+		elseif gearAct.kind == "limit" then
+			GameState.status.action = ("Limit Break %s (+%d -> +%d)"):format(gearAct.gearId, gearAct.level, gearAct.level + 1)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Gear", "limit", gearAct.gearId, gearAct.fodderIds)
+			if ok and type(res) == "table" and res.ok then
+				GameState.stats.gearUpgrades += 1
+				gearSucceeded = true
+			end
+		elseif gearAct.kind == "upgrade" then
+			GameState.status.action = ("Upgrade %s (Lv.%d)"):format(gearAct.gearId, gearAct.level)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Gear", "upgrade", gearAct.gearId)
+			if ok and type(res) == "table" and res.ok then
+				GameState.stats.gearUpgrades += 1
+				gearSucceeded = true
+			end
+		elseif gearAct.kind == "salvagemany" then
+			GameState.status.action = ("Salvage %d gear"):format(#gearAct.gearIds)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Gear", "salvagemany", gearAct.gearIds)
+			if ok and type(res) == "table" and res.ok then
+				gearSucceeded = true
+			else
+				local cd = os.clock() + (tonumber(Config.Gear.failureCooldown) or 30)
+				for _, sid in ipairs(gearAct.gearIds) do
+					GameState.cooldowns.gear[sid] = cd
+				end
+			end
+		end
+		if gearSucceeded then
+			return
+		end
+		if gearAct.gearId then
+			GameState.cooldowns.gear[gearAct.gearId] = os.clock() + (tonumber(Config.Gear.failureCooldown) or 30)
+		end
+	end
+
+	-- Priority 7.5: Auto-Pet (Lock S 5*, Sell Dupes after S 5*, Hatch All Eggs, Auto-Fuse, Equip Best Tier List Pet)
+	local petAct = findBestPetAction(data)
+	if petAct then
+		GameState.status.state = "AutoPet"
+		local petOk = false
+		if petAct.kind == "lock" then
+			GameState.status.action = ("Lock S 5* pet %s"):format(petAct.petId)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Pet", "lock", petAct.petId, true)
+			if ok and type(res) == "table" and res.ok then
+				petOk = true
+			end
+		elseif petAct.kind == "sellmany" then
+			GameState.status.action = ("Sell %d dupe pets (S 5* owned)"):format(#petAct.petIds)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Pet", "sellmany", petAct.petIds)
+			if ok and type(res) == "table" and res.ok then
+				petOk = true
+			else
+				local cd = os.clock() + (tonumber(Config.Pet.failureCooldown) or 20)
+				for _, sid in ipairs(petAct.petIds) do
+					GameState.cooldowns.pet[sid] = cd
+				end
+			end
+		elseif petAct.kind == "hatch" then
+			local verb = petAct.eggKind == "beast" and "beast" or "hatch"
+			GameState.status.action = ("Hatch %dx %s egg"):format(petAct.count, petAct.eggKind)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Pet", verb, petAct.count)
+			if ok and type(res) == "table" and res.ok then
+				petOk = true
+			end
+		elseif petAct.kind == "fuse" then
+			GameState.status.action = ("Fuse %s (*%d -> *%d)"):format(petAct.species, petAct.stars, petAct.stars + 1)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Pet", "fuse", petAct.targetId, petAct.fodderId)
+			if ok and type(res) == "table" and res.ok then
+				petOk = true
+			end
+		elseif petAct.kind == "equip" then
+			GameState.status.action = ("Equip best pet: %s"):format(petAct.species)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Pet", "equip", petAct.petId)
+			if ok and type(res) == "table" and res.ok then
+				data.petId = petAct.petId
+				petOk = true
+			end
+		end
+		if petOk then
+			return
+		end
+		if petAct.petId then
+			GameState.cooldowns.pet[petAct.petId] = os.clock() + (tonumber(Config.Pet.failureCooldown) or 20)
+		end
+	end
+
+	-- Priority 8: Auto-Crest (Roll until >= minRarity on each active team member)
+	local crestTarget = findBestCrestTarget(data, activeTeam)
+	if crestTarget then
+		GameState.status.state = "AutoCrest"
+		GameState.status.action = ("Rolling crest on %s (min R%d)"):format(crestTarget, Config.Crest.minRarity)
+		HUD.Refresh(data, paused)
+
+		local crestOk = false
+		for _ = 1, Config.Crest.maxRollsPerTick do
+			if not active or runId ~= myRun or paused then
+				break
+			end
+			local ok, res = GameBridge.Invoke("Crest", "auto", { crestTarget, Config.Crest.minRarity })
+			if not ok or type(res) ~= "table" or not res.ok then
+				break
+			end
+			crestOk = true
+			GameState.stats.crestRolls += 1
+			local inner = res.res
+			if type(inner) == "table" and (inner.hit or inner.out) then
+				break
+			end
+		end
+		if crestOk then
+			return
+		end
+		GameState.cooldowns.crest[crestTarget] = os.clock() + 15
+	end
+
+	-- Priority 9: InRaid -> Latest Story (if Raid Normal not viable) -> Infinite Mode (if Story also not viable)
+	if Config.Raid.enabled and raidViable and GameState.inRaid then
+		GameState.status.state = "InRaid"
+		GameState.status.action = "Farming " .. GameState.status.stageSummary
+		HUD.Refresh(data, paused)
+		return
+	end
+
+	-- Tier 3 Fallback: Infinite Mode (inf) when latest Story stage was lost / not viable
+	if not storyViable then
+		if GameState.inStory then
+			GameBridge.Invoke("Story", "leave")
+			GameState.inStory = false
+		end
+		if GameState.inRaid then
+			GameBridge.Invoke("Raid", "leave")
+			GameState.inRaid = false
+		end
+		GameState.status.state = "Infinite"
+		GameState.status.stageSummary = "INFINITE MODE (Inf)"
+		GameState.status.action = "Farming Infinite waves (powering up)"
+		HUD.Refresh(data, paused)
+		return
+	end
+
+	-- Tier 2 Fallback: Latest Story Stage (when Raid Normal not viable, or Raid disabled)
+	local nextStage, nextDiff = findNextStoryStage(data)
+	if nextStage and nextDiff then
+		local diffName = (Story.Diffs and Story.Diffs[nextDiff] and Story.Diffs[nextDiff].name) or ("D" .. tostring(nextDiff))
+		local stObj = type(Story.Stage) == "function" and Story.Stage(nextStage) or nil
+		local stCode = (type(stObj) == "table" and stObj.code) or tostring(nextStage)
+		GameState.status.stageSummary = ("%s %s"):format(diffName, stCode)
+
+		local stalled = GameState.inStory and GameState.lastBattleAt > 0 and (os.clock() - GameState.lastBattleAt > Config.Runtime.battleStallTimeout)
+		if stalled then
+			logWarn("Battle stalled — requesting Resync")
+			GameBridge.Fire("Resync")
+			GameState.inStory = false
+		end
+
+		if not GameState.inStory then
+			GameState.status.state = "StoryPush"
+			GameState.status.action = ("Entering %s %s"):format(diffName, stCode)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Story", "start", nextStage, nextDiff)
+			if ok and type(res) == "table" and res.ok then
+				GameState.inStory = true
+				GameState.currentStage = nextStage
+				GameState.currentDiff = nextDiff
+				GameState.lastBattleAt = os.clock()
+			end
+			return
+		else
+			GameState.status.state = "InBattle"
+			GameState.status.action = ("Running %s %s"):format(diffName, stCode)
+			HUD.Refresh(data, paused)
+			return
+		end
+	end
+
+	GameState.status.state = "Idle"
+	GameState.status.action = "Waiting for next cycle..."
+	HUD.Refresh(data, paused)
+end
+
+function Runner.Stop()
+	active = false
+	runId += 1
+	SpeedAndNoAnim.Restore()
+	RewardCloser.Restore()
+	maid:Clean()
+	HUD.gui = nil
+	HUD.rootFrame = nil
+	HUD.showBtn = nil
+	HUD.statusDot = nil
+	HUD.statusStroke = nil
+	HUD.avatarImg = nil
+	HUD.wingLeftImg = nil
+	HUD.wingRightImg = nil
+	HUD.pauseBtn = nil
+	HUD.hidden = false
+	table.clear(HUD.labels)
+	table.clear(HUD.lastText)
+	table.clear(HUD.lastImg)
+	table.clear(HUD.bars)
+	table.clear(HUD.heroCards)
+	table.clear(HUD.petCards)
+	logDebug("Stopped cleanly.")
+end
+
+function Runner.TogglePause(): boolean
+	paused = not paused
+	return paused
+end
+
+function Runner.Start()
+	if active then
+		return
+	end
+	active = true
+	paused = false
+	runId += 1
+	consecutiveFailures = 0
+	GameState.startedAt = os.clock()
+	local myRun = runId
+
+	GamePassUnlocker.Apply()
+	SpeedAndNoAnim.Apply()
+	RewardCloser.Attach(maid)
+	GameState.AttachListeners(maid)
+	HUD.Build(maid, Runner.TogglePause, Runner.Stop)
+
+	-- Re-apply FPS lock immediately on window focus changes (prevents Roblox/Alt-Tab reverting to 60 FPS)
+	local function reapplyFpsCap()
+		if not active or not Config.Performance.enabled then
+			return
+		end
+		local targetFps = tonumber(Config.Performance.lockFps)
+		if targetFps and targetFps > 0 and type(setfpscap) == "function" then
+			pcall(setfpscap, math.floor(targetFps))
+			env._APL_FpsLocked = true
+		end
+	end
+	maid:Give(UserInputService.WindowFocused:Connect(reapplyFpsCap))
+	maid:Give(UserInputService.WindowFocusReleased:Connect(reapplyFpsCap))
+
+	-- Dedicated Background Rapid Auto-Roll Thread (S-Tier only, non-blocking)
+	local rollThread = task.spawn(function()
+		local rfRoll = getFunc("Roll")
+		while active and runId == myRun do
+			if not paused and Config.Roll.enabled and os.clock() >= GameState.cooldowns.rollUntil then
+				local data = GameState.GetData()
+				if data and (not Config.Tutorial.enabled or (tonumber(data.tut) or 0) >= 2) then
+					local rollPlan = findWantedLiveBanner(data, {})
+					if rollPlan then
+						rfRoll = rfRoll or getFunc("Roll")
+						if rfRoll then
+							local featuredArg = rollPlan.bannerId == nil and (type(BannerUI.FeaturedNow) == "function" and BannerUI.FeaturedNow() or nil) or nil
+							local tierArg = type(BannerUI.TierId) == "function" and BannerUI.TierId() or nil
+							local ok, res = pcall(function()
+								return rfRoll:InvokeServer(rollPlan.count, rollPlan.bannerId, nil, featuredArg, tierArg)
+							end)
+							if ok and type(res) == "table" and res.ok then
+								GameState.stats.rolls += rollPlan.count
+							else
+								local msg = (type(res) == "table" and type(res.msg) == "string") and string.lower(res.msg) or ""
+								if string.find(msg, "too fast", 1, true) then
+									local waitGap = (type(Defs.SummonWait) == "function" and tonumber(Defs.SummonWait(rollPlan.count))) or 0.35
+									task.wait(math.max(0.15, waitGap))
+								else
+									GameState.cooldowns.rollUntil = os.clock() + 3
+								end
+							end
+							task.wait(tonumber(Config.Roll.rollInterval) or 0.12)
+							continue
+						end
+					end
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+	maid:Give(rollThread)
+
+	local thread = task.spawn(function()
+		while active and runId == myRun do
+			local ok, err = xpcall(function()
+				step(myRun)
+			end, debug.traceback)
+			if ok then
+				consecutiveFailures = 0
+			else
+				consecutiveFailures += 1
+				logWarn(("Step error (%d/%d): %s"):format(consecutiveFailures, Config.Runtime.maxConsecutiveFailures, tostring(err)))
+				if consecutiveFailures >= Config.Runtime.maxConsecutiveFailures then
+					GameState.status.state = "Halted"
+					GameState.status.action = "Circuit breaker triggered"
+					HUD.Refresh(GameState.GetData(), true)
+					Runner.Stop()
+					return
+				end
+			end
+			task.wait(Config.Runtime.tickInterval)
+		end
+	end)
+	maid:Give(thread)
+end
+
+--------------------------------------------------------------------------------
+-- 9. Export & Auto-Start
+--------------------------------------------------------------------------------
+local API = {
+	Start = Runner.Start,
+	Stop = Runner.Stop,
+	TogglePause = Runner.TogglePause,
+	UnlockAllPasses = GamePassUnlocker.Apply,
+	Config = Config,
+	SaveConfig = saveConfig,
+	State = GameState,
+}
+env.APL_Kaitun = API
+
+Runner.Start()
+return API
