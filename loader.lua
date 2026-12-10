@@ -14,6 +14,7 @@ local Scripts = {
     [10708913337] = "https://raw.githubusercontent.com/MomoHub007/ZeroX-Best-Script/refs/heads/main/Games/Anime%20Dice",
     [10552240401] = "https://raw.githubusercontent.com/MomoHub007/ZeroX-Best-Script/refs/heads/main/Games/Defense%20Anime%20Rng",
     [10766972131] = "https://raw.githubusercontent.com/MomoHub007/ZeroX-Best-Script/refs/heads/main/Games/Throw%20a%20food",
+    [10774764208] = "https://raw.githubusercontent.com/MomoHub007/ZeroX-Best-Script/refs/heads/main/Games/Kaitun%20anime%20pixel.lua",
 }
 
 local gameId = game.GameId
