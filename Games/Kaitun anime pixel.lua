@@ -95,12 +95,17 @@ local DefaultConfig = {
 		-- Gear-farm squad pinned: Tempest Slime, Masked Flame Swordswoman, Braided Captain, Water Goddess
 		-- Any unit not owned yet is automatically filled by the strongest owned Damage unit until rolled
 		forceUnits = { "tempest", "flamemask", "braid", "watergod" },
+		-- Endgame All-Raid Squad: automatically switches to this team once all 4 units are owned
+		-- If player owns any Divine unit (e.g. soulking), it automatically replaces Crimson Lioness ("lioness")
+		endgameTeamEnabled = true,
+		endgameUnits = { "herox", "lioness", "scientist", "moonfang" },
+		endgameDivineReplaceTarget = "lioness",
 		teamSwapCooldown = 3.0,
 		-- Squad composition: 2 Damage, 1 Healer, 1 Support (Beebom Best Overall Team layout)
 		slots = { "damage", "damage", "healer", "support" },
 		-- Priority lists aligned to ProGameGuides Anime Pixel Legends Tier List (S -> A -> B)
 		-- Verified 1-to-1 against Shared.Defs.Chars (PlaceVersion 802)
-		priority = {
+		priority = {	
 			damage = {
 				-- S-Tier (ProGameGuides)
 				"soulking",   -- Soul King (Divine — #1 overall)
@@ -248,6 +253,8 @@ local DefaultConfig = {
 		minKeepTierBonus = 18000,
 		targetPerType = 3,
 		targetPlusLevel = 10,
+		-- Keep Grade S/X drops even after 3x +10, upgrade/LB them to +10 first, then unlock & salvage weaker non-S +10 pieces until 3x +10 Grade S/X
+		replaceWithSGrade = true,
 		minReserveGems = 0,
 		maxGearLevel = 5,
 		failureCooldown = 30,
@@ -371,6 +378,22 @@ local DefaultConfig = {
 		winsToStepUp = 5,
 		-- After stepping down, never step back up until team power increases by at least +10%
 		stepUpPowerGrowth = 1.10,
+		-- Strict Raid Team Rotation (MrGuider): NEVER enter any Raid unless all 4 heroes of its team are owned AND Awakened
+		strictRaidTeams = true,
+		rotateWinsPerBoss = 5,
+		raidRotationOrder = { "raid_gun", "rb_golem", "rb_twin" },
+		raidTeams = {
+			raid_gun = {
+				{ "tempest", "braid", "flamemask", "moonfang" }, -- MrGuider Gun Devil Abyss team
+				{ "tempest", "braid", "flamemask", "watergod" }, -- Fallback Gun Devil team when moonfang is not ready
+			},
+			rb_golem = {
+				{ "lioness", "scientist", "ashknight", "firefoot" }, -- MrGuider Siege Golem Abyss team
+			},
+			rb_twin = {
+				{ "knight", "herox", "soulking", "goddess" }, -- MrGuider Twin Devils team
+			},
+		},
 		-- Auto-progress gear from Tier A -> Tier S across soloable Raid bosses & Story before Gun Devil endgame
 		gearProgression = true,
 		raidAuto = true,
@@ -958,6 +981,11 @@ local GameState = {
 		consecutiveLosses = 0,
 		consecutiveWins = 0,
 	},
+	raidRotation = {
+		currentBossKey = "",
+		winsOnCurrentBoss = 0,
+		advancePending = false,
+	},
 	fallback = {
 		raidNormalFailedUntil = 0,
 		raidNormalFailedPower = 0,
@@ -1082,6 +1110,24 @@ function GameState.AttachListeners(maid: any)
 							logDebug(("Raid %s: %d wins & power +10%% -> stepping UP to diff %d"):format(bKey, winsNeed, curCap + 1))
 						end
 					end
+
+					-- 5-Win Rotation across eligible Raid bosses (MrGuider strict teams)
+					if Config.Raid.strictRaidTeams then
+						if GameState.raidRotation.currentBossKey == "" then
+							GameState.raidRotation.currentBossKey = bKey
+						end
+						if bKey == GameState.raidRotation.currentBossKey then
+							GameState.raidRotation.winsOnCurrentBoss += 1
+							local rotTarget = math.max(1, tonumber(Config.Raid.rotateWinsPerBoss) or 5)
+							if GameState.raidRotation.winsOnCurrentBoss >= rotTarget then
+								GameState.raidRotation.winsOnCurrentBoss = 0
+								GameState.raidRotation.advancePending = true
+								GameState.cooldowns.raidUntil = 0
+								GameState.inRaid = false
+								logDebug(("Raid %s reached %d wins -> rotating to next eligible Raid"):format(bKey, rotTarget))
+							end
+						end
+					end
 				else
 					GameState.raidAdaptive.consecutiveLosses += 1
 					GameState.raidAdaptive.consecutiveWins = 0
@@ -1173,7 +1219,141 @@ local function computeUnitScore(charKey: string, data: { [string]: any }, roleCa
 	return rarityTier * 1000000 + tiebreaker
 end
 
-local function buildOptimalMetaTeam(data: { [string]: any }): ({ string }, { [string]: number }, boolean)
+local function resolveEndgameTeam(data: { [string]: any }): { string }?
+	if not Config.MetaTeam.endgameTeamEnabled or type(Config.MetaTeam.endgameUnits) ~= "table" or #Config.MetaTeam.endgameUnits == 0 then
+		return nil
+	end
+	local owned = type(data.owned) == "table" and data.owned or {}
+	local replaceTarget = tostring(Config.MetaTeam.endgameDivineReplaceTarget or "lioness")
+
+	local bestDivineKey: string? = nil
+	local bestDivineScore = -1
+	for k, count in pairs(owned) do
+		local def = Defs.Chars and Defs.Chars[k]
+		if count ~= nil and def and def.test ~= true and isUnitDivine(k, def) then
+			local sc = computeUnitScore(k, data, getUnitRoleCategory(def))
+			if sc > bestDivineScore then
+				bestDivineScore = sc
+				bestDivineKey = k
+			end
+		end
+	end
+
+	local resolved: { string } = {}
+	local used: { [string]: boolean } = {}
+	for _, rawKey in ipairs(Config.MetaTeam.endgameUnits) do
+		local charKey = rawKey
+		if charKey == replaceTarget and bestDivineKey then
+			charKey = bestDivineKey
+		end
+		if type(charKey) ~= "string" or owned[charKey] == nil or used[charKey] or not (Defs.Chars and Defs.Chars[charKey]) then
+			return nil
+		end
+		used[charKey] = true
+		table.insert(resolved, charKey)
+	end
+	return resolved
+end
+
+local function isRaidTeamReady(data: { [string]: any }, unitList: { string }): boolean
+	if type(unitList) ~= "table" or #unitList == 0 then
+		return false
+	end
+	local owned = type(data.owned) == "table" and data.owned or {}
+	local evo = type(data.evo) == "table" and data.evo or {}
+	for _, charKey in ipairs(unitList) do
+		local def = Defs.Chars and Defs.Chars[charKey]
+		if type(charKey) ~= "string" or owned[charKey] == nil or not def then
+			return false
+		end
+		-- Must be Awakened (evo == true) for every unit that has an evolved form
+		if def.evolved ~= nil and evo[charKey] ~= true then
+			return false
+		end
+	end
+	return true
+end
+
+local function getReadyTeamForRaidBoss(data: { [string]: any }, bossKey: string): { string }?
+	local teamsMap = type(Config.Raid.raidTeams) == "table" and Config.Raid.raidTeams or nil
+	local variants = teamsMap and teamsMap[bossKey] or nil
+	if type(variants) ~= "table" then
+		return nil
+	end
+	for _, candidate in ipairs(variants) do
+		if type(candidate) == "table" and isRaidTeamReady(data, candidate) then
+			return candidate
+		end
+	end
+	return nil
+end
+
+local function getEligibleRaids(data: { [string]: any }): { { bossKey: string, team: { string } } }
+	local eligible: { { bossKey: string, team: { string } } } = {}
+	local seen: { [string]: boolean } = {}
+	local order = type(Config.Raid.raidRotationOrder) == "table" and Config.Raid.raidRotationOrder or { "raid_gun", "rb_golem", "rb_twin" }
+	for _, bKey in ipairs(order) do
+		if type(bKey) == "string" and not seen[bKey] then
+			seen[bKey] = true
+			local readyTeam = getReadyTeamForRaidBoss(data, bKey)
+			if readyTeam then
+				table.insert(eligible, { bossKey = bKey, team = readyTeam })
+			end
+		end
+	end
+	if type(Config.Raid.raidTeams) == "table" then
+		for bKey in pairs(Config.Raid.raidTeams) do
+			if type(bKey) == "string" and not seen[bKey] then
+				seen[bKey] = true
+				local readyTeam = getReadyTeamForRaidBoss(data, bKey)
+				if readyTeam then
+					table.insert(eligible, { bossKey = bKey, team = readyTeam })
+				end
+			end
+		end
+	end
+	return eligible
+end
+
+local function pickRotatedRaid(data: { [string]: any }): (string?, { string }?)
+	local eligible = getEligibleRaids(data)
+	if #eligible == 0 then
+		GameState.raidRotation.currentBossKey = ""
+		GameState.raidRotation.winsOnCurrentBoss = 0
+		GameState.raidRotation.advancePending = false
+		return nil, nil
+	end
+
+	local curKey = GameState.raidRotation.currentBossKey
+	local curIdx: number? = nil
+	for i, entry in ipairs(eligible) do
+		if entry.bossKey == curKey then
+			curIdx = i
+			break
+		end
+	end
+
+	if GameState.raidRotation.advancePending then
+		GameState.raidRotation.advancePending = false
+		if curIdx and #eligible > 1 then
+			local nextIdx = (curIdx % #eligible) + 1
+			local nxt = eligible[nextIdx]
+			GameState.raidRotation.currentBossKey = nxt.bossKey
+			GameState.raidRotation.winsOnCurrentBoss = 0
+			return nxt.bossKey, nxt.team
+		end
+	end
+
+	if curIdx then
+		return eligible[curIdx].bossKey, eligible[curIdx].team
+	end
+
+	GameState.raidRotation.currentBossKey = eligible[1].bossKey
+	GameState.raidRotation.winsOnCurrentBoss = 0
+	return eligible[1].bossKey, eligible[1].team
+end
+
+local function buildOptimalMetaTeam(data: { [string]: any }, overridePinnedTeam: { string }?): ({ string }, { [string]: number }, boolean)
 	local owned = data.owned
 	if type(owned) ~= "table" then
 		return {}, {}, false
@@ -1196,9 +1376,12 @@ local function buildOptimalMetaTeam(data: { [string]: any }): ({ string }, { [st
 	local roleCounts: { [string]: number } = {}
 	local forceCredit: { [string]: number } = {}
 
-	-- Pass 0: Include any user-pinned forceUnits that are owned
-	if type(Config.MetaTeam.forceUnits) == "table" then
-		for _, charKey in ipairs(Config.MetaTeam.forceUnits) do
+	-- Pass 0: Use exact Raid boss team when running an eligible Raid; otherwise Endgame Team (if owned) or forceUnits
+	local activePinned = if type(overridePinnedTeam) == "table" and #overridePinnedTeam > 0
+		then overridePinnedTeam
+		else (resolveEndgameTeam(data) or Config.MetaTeam.forceUnits)
+	if type(activePinned) == "table" then
+		for _, charKey in ipairs(activePinned) do
 			if #chosen >= maxTeamSize then
 				break
 			end
@@ -1269,12 +1452,12 @@ local function buildOptimalMetaTeam(data: { [string]: any }): ({ string }, { [st
 	end
 
 	-- Formation sort (verified from Client.Field u3: Slot 1 X=410 is Front-most -> Slot 4 X=90 is Back-most)
-	-- Front -> Back order: tank (1) -> fighter (2) -> support (3) -> healer (4) -> ranged (5, always in back)
+	-- Front -> Back order: tank (1) -> support (2) -> healer (3) -> fighter/melee DPS (4) -> ranged DPS (5, back-most)
 	local FORMATION_RANK: { [string]: number } = {
 		tank = 1,
-		fighter = 2,
-		support = 3,
-		healer = 4,
+		support = 2,
+		healer = 3,
+		fighter = 4,
 		ranged = 5,
 	}
 	table.sort(chosen, function(a: string, b: string): boolean
@@ -1674,8 +1857,21 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 		return 0
 	end
 
-	-- Group all kept S+A Legendary+ gears by template ID
-	local byTemplate: { [string]: { { id: string, obj: { [string]: any }, r: number, l: number, q: number } } } = {}
+	local function isSGradeGear(gObj: { [string]: any }): boolean
+		if type(Equip.Grade) == "function" then
+			local okG, gr = pcall(Equip.Grade, gObj)
+			if okG and type(gr) == "table" and (gr.id == "S" or gr.id == "X") then
+				return true
+			end
+		end
+		return gearQuality(gObj) >= 0.9
+	end
+
+	local replaceWithS = Config.Gear.replaceWithSGrade ~= false
+
+	-- Group all kept Legendary+ gears by template ID
+	type GearEntry = { id: string, obj: { [string]: any }, r: number, l: number, q: number, isS: boolean }
+	local byTemplate: { [string]: { GearEntry } } = {}
 	for gid, gObj in pairs(gearBag) do
 		if type(gObj) == "table" and isKeptGear(gObj) and type(gObj.t) == "string" then
 			local list = byTemplate[gObj.t]
@@ -1689,15 +1885,48 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 				r = tonumber(gObj.r) or 1,
 				l = tonumber(gObj.l) or 0,
 				q = gearQuality(gObj),
+				isS = isSGradeGear(gObj),
 			})
 		end
 	end
 
-	-- Sort each kept template group: Rarity -> Level -> Equip.Quality (highest first)
+	-- Classify each template group:
+	-- - Keep top `targetPerType` +10 pieces (Grade S/X prioritized over A/B/C/D)
+	-- - Any +10 piece pushed out of top `targetPerType` by a new +10 Grade S/X goes into `replacedMaxIds` (unequip -> unlock -> salvage)
+	-- - If we don't yet have `targetPerType` Grade S/X +10 pieces, protect unmaxed Grade S/X pieces in `upgradeTargets` so they reach +10 first
 	local mainSet: { [string]: boolean } = {}
-	local maxedTypes: { [string]: boolean } = {}
+	local upgradeTargetsByTmpl: { [string]: { GearEntry } } = {}
+	local canSalvageExcess: { [string]: boolean } = {}
+	local replacedMaxIds: { [string]: boolean } = {}
+
 	for tmpl, list in pairs(byTemplate) do
-		table.sort(list, function(a, b)
+		local maxed: { GearEntry } = {}
+		local unmaxed: { GearEntry } = {}
+		for _, entry in ipairs(list) do
+			if entry.l >= targetPlus then
+				table.insert(maxed, entry)
+			else
+				table.insert(unmaxed, entry)
+			end
+		end
+
+		table.sort(maxed, function(a, b)
+			if replaceWithS and a.isS ~= b.isS then
+				return a.isS
+			end
+			if a.r ~= b.r then
+				return a.r > b.r
+			end
+			if a.q ~= b.q then
+				return a.q > b.q
+			end
+			return a.id < b.id
+		end)
+
+		table.sort(unmaxed, function(a, b)
+			if replaceWithS and a.isS ~= b.isS then
+				return a.isS
+			end
 			if a.r ~= b.r then
 				return a.r > b.r
 			end
@@ -1709,18 +1938,57 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 			end
 			return a.id < b.id
 		end)
-		local maxedCount = 0
-		for i, entry in ipairs(list) do
+
+		local sMaxCount = 0
+		for i, entry in ipairs(maxed) do
 			if i <= targetPerType then
 				mainSet[entry.id] = true
-			end
-			if entry.l >= targetPlus then
-				maxedCount += 1
+				if entry.isS then
+					sMaxCount += 1
+				end
+			else
+				-- Replaced +10 (weaker non-S +10 displaced by a newly maxed Grade S/X +10)
+				replacedMaxIds[entry.id] = true
 			end
 		end
-		if maxedCount >= targetPerType then
-			maxedTypes[tmpl] = true
+
+		local targets: { GearEntry } = {}
+		local pickedTarget: { [string]: boolean } = {}
+
+		-- 1) Fill up to `targetPerType` total +10 pieces first
+		local needBase = math.max(0, targetPerType - #maxed)
+		for i = 1, math.min(needBase, #unmaxed) do
+			local entry = unmaxed[i]
+			mainSet[entry.id] = true
+			pickedTarget[entry.id] = true
+			table.insert(targets, entry)
 		end
+
+		-- 2) If replaceWithS is on and we still have non-S +10 slots, protect incoming Grade S/X pieces until they reach +10
+		if replaceWithS and sMaxCount < targetPerType then
+			local needS = targetPerType - sMaxCount
+			local haveSInTargets = 0
+			for _, tEntry in ipairs(targets) do
+				if tEntry.isS then
+					haveSInTargets += 1
+				end
+			end
+			for _, entry in ipairs(unmaxed) do
+				if haveSInTargets >= needS then
+					break
+				end
+				if entry.isS and not pickedTarget[entry.id] then
+					mainSet[entry.id] = true
+					pickedTarget[entry.id] = true
+					table.insert(targets, entry)
+					haveSInTargets += 1
+				end
+			end
+		end
+
+		upgradeTargetsByTmpl[tmpl] = targets
+		-- Safe to salvage excess duplicates when we have >= targetPerType +10 AND no pending upgrade/S-replacement targets needing fodder
+		canSalvageExcess[tmpl] = (#maxed >= targetPerType) and (#targets == 0)
 	end
 
 	-- 2. Auto-Lock any main kept piece that reached +10
@@ -1736,16 +2004,41 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 		end
 	end
 
+	-- 2.5. Replaced non-S +10 cleanup: unequip from bench if worn, then unlock so Step 5 salvages it for Gems/Ore
+	if Config.Gear.autoSalvage then
+		for gid in pairs(replacedMaxIds) do
+			local gObj = gearBag[gid]
+			if gObj and now >= (GameState.cooldowns.gear[gid] or 0) then
+				local wearer = wornBy[gid]
+				if wearer then
+					if not onActiveTeam[wearer.owner] then
+						return {
+							kind = "unequip",
+							gearId = gid,
+							unequipOwner = wearer.owner,
+							unequipSlot = wearer.slot,
+						}
+					end
+				elseif gObj.lk == true then
+					return {
+						kind = "unlock",
+						gearId = gid,
+					}
+				end
+			end
+		end
+	end
+
 	local gems = tonumber(data.gems) or 0
 	local reserve = math.max(tonumber(Config.Gear.minReserveGems) or 0, tonumber(Config.Roll.reserveGems) or 0)
 	local maxBaseLv = math.min(tonumber(Meta.GearMaxLevel) or 5, tonumber(Config.Gear.maxGearLevel) or 5)
 
-	-- 3. Auto-Limit Break (+5 -> +10) for kept S+A Legendary+ pieces using weakest unlocked/unworn duplicates
+	-- 3. Auto-Limit Break (+5 -> +10) for upgradeTargets (including incoming Grade S/X replacements) using weakest unlocked/unworn duplicates
 	if Config.Gear.autoLimitBreak then
-		for tmpl, list in pairs(byTemplate) do
-			if not maxedTypes[tmpl] and #list > 1 then
-				for i = 1, math.min(targetPerType, #list) do
-					local entry = list[i]
+		for tmpl, targets in pairs(upgradeTargetsByTmpl) do
+			local list = byTemplate[tmpl]
+			if #targets > 0 and list and #list > 1 then
+				for _, entry in ipairs(targets) do
 					local gid = entry.id
 					local gObj = entry.obj
 					if entry.l >= maxBaseLv and entry.l < targetPlus and now >= (GameState.cooldowns.gear[gid] or 0) then
@@ -1761,7 +2054,7 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 									local fodderPool: { { id: string, l: number, q: number } } = {}
 									for _, cid in ipairs(rawDupes) do
 										local cObj = gearBag[cid]
-										if cObj and not mainSet[cid] and cObj.lk ~= true and wornBy[cid] == nil and now >= (GameState.cooldowns.gear[cid] or 0) then
+										if cObj and not mainSet[cid] and not replacedMaxIds[cid] and cObj.lk ~= true and wornBy[cid] == nil and now >= (GameState.cooldowns.gear[cid] or 0) then
 											table.insert(fodderPool, {
 												id = cid,
 												l = tonumber(cObj.l) or 0,
@@ -1797,7 +2090,7 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 		end
 	end
 
-	-- 4. Auto-Upgrade (0 -> +5 using Gems): active team equipped gear first, then kept S+A main pieces with duplicates waiting
+	-- 4. Auto-Upgrade (0 -> +5 using Gems): active team equipped gear first, then upgradeTargets (incl. incoming Grade S/X replacements)
 	if Config.Gear.autoUpgradeEquipped then
 		local targetGearId: string? = nil
 		local lowestLv = maxBaseLv
@@ -1827,13 +2120,14 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 			end
 		end
 
-		-- 4B. Main kept S+A pieces in bag that have duplicates waiting to Limit Break
+		-- 4B. Pending upgradeTargets (base pieces or new Grade S/X replacements)
 		if not targetGearId and Config.Gear.autoLimitBreak then
-			for tmpl, list in pairs(byTemplate) do
-				if not maxedTypes[tmpl] and #list > targetPerType then
-					for i = 1, math.min(targetPerType, #list) do
-						local entry = list[i]
-						if entry.l < lowestLv and now >= (GameState.cooldowns.gear[entry.id] or 0) then
+			for tmpl, targets in pairs(upgradeTargetsByTmpl) do
+				local list = byTemplate[tmpl]
+				if #targets > 0 and list then
+					for _, entry in ipairs(targets) do
+						local hasWaitingDupes = #list > targetPerType
+						if (entry.isS or hasWaitingDupes) and entry.l < lowestLv and now >= (GameState.cooldowns.gear[entry.id] or 0) then
 							local cost = 0
 							if type(Meta.UpgradeCost) == "function" then
 								local okC, c = pcall(Meta.UpgradeCost, entry.obj)
@@ -1860,7 +2154,7 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 		end
 	end
 
-	-- 5. Auto-Salvage: r < 4, NOT in S+A list, or excess copies when type already has 3x +10 (NEVER locked or worn)
+	-- 5. Auto-Salvage: r < 4, replaced non-S +10 (unlocked & unworn), or excess copies when no upgrade/S-replacement target is pending
 	if Config.Gear.autoSalvage then
 		local salvageBatch: { string } = {}
 		for gid, gObj in pairs(gearBag) do
@@ -1871,7 +2165,9 @@ local function findBestGearAction(data: { [string]: any }, team: { string }): { 
 				local shouldSalvage = false
 				if not isKeptGear(gObj) then
 					shouldSalvage = true
-				elseif type(gObj.t) == "string" and maxedTypes[gObj.t] and not mainSet[gid] then
+				elseif replacedMaxIds[gid] then
+					shouldSalvage = true
+				elseif type(gObj.t) == "string" and canSalvageExcess[gObj.t] and not mainSet[gid] then
 					shouldSalvage = true
 				end
 				if shouldSalvage then
@@ -3860,8 +4156,50 @@ local function step(myRun: number)
 		return
 	end
 
+	-- Strict Raid Team Rotation (MrGuider): only enter a Raid if all 4 heroes of its recommended team are owned & Awakened
+	local strictMode = Config.Raid.strictRaidTeams == true
+	local rotBoss: string? = nil
+	local rotTeam: { string }? = nil
+	if Config.Raid.enabled and strictMode then
+		rotBoss, rotTeam = pickRotatedRaid(data)
+	end
+
+	local curTeamRaw = type(data.team) == "table" and data.team or {}
+	local endgameReadyPre = resolveEndgameTeam(data) ~= nil
+	local awkPre = findAwakenMaterialPlan(data, curTeamRaw)
+	local medalBossPre = (awkPre and awkPre.kind == "farm_raid_boss") and tostring(awkPre.bossKey) or nil
+	local medalBossTeamPre = medalBossPre and getReadyTeamForRaidBoss(data, medalBossPre) or nil
+	local needMedalPre = Config.AwakenFarm.enabled
+		and (Config.AwakenFarm.autoFarmMedalBoss or endgameReadyPre)
+		and medalBossPre ~= nil
+		and (not strictMode or medalBossTeamPre ~= nil)
+
+	local raidViablePre = canTryRaidNormal(data)
+	local gearPre = (not needMedalPre and Config.Raid.enabled and raidViablePre and (not strictMode or rotBoss ~= nil))
+		and findGearProgressionTarget(data, curTeamRaw) or nil
+	local wantRaidPre = if strictMode
+		then ((needMedalPre and raidViablePre) or (Config.Raid.enabled and raidViablePre and rotBoss ~= nil and (gearPre == nil or gearPre.mode == "raid")))
+		else ((needMedalPre and raidViablePre) or (Config.Raid.enabled and raidViablePre and (gearPre == nil or gearPre.mode == "raid")))
+
+	local overridePinnedTeam: { string }? = nil
+	if wantRaidPre then
+		if needMedalPre and medalBossTeamPre then
+			overridePinnedTeam = medalBossTeamPre
+		elseif strictMode and rotTeam then
+			overridePinnedTeam = rotTeam
+		elseif not strictMode then
+			local upcomingBoss = if needMedalPre
+				then tostring(awkPre.bossKey)
+				elseif gearPre and gearPre.bossKey then tostring(gearPre.bossKey)
+				else tostring(Config.Raid.bossKey or Raid.BossKey or "raid_gun")
+			if upcomingBoss == "raid_gun" then
+				overridePinnedTeam = Config.MetaTeam.forceUnits
+			end
+		end
+	end
+
 	-- Update team summary for HUD
-	local optTeam, roleCounts, needsSwap = buildOptimalMetaTeam(data)
+	local optTeam, roleCounts, needsSwap = buildOptimalMetaTeam(data, overridePinnedTeam)
 	local activeTeam = (type(data.team) == "table" and #data.team > 0) and data.team or optTeam
 	GameState.status.teamSummary = #optTeam > 0 and table.concat(optTeam, " | ") or "-"
 
@@ -3944,21 +4282,28 @@ local function step(myRun: number)
 		return
 	end
 
-	-- Priority 4.5: Tier 1 = Raid (Gun Devil) -> Tier 2 = Latest Story -> Tier 3 = Infinite Mode (inf)
+	-- Priority 4.5: Tier 1 = Raid (strict team rotation if enabled) -> Tier 2 = Latest Story -> Tier 3 = Infinite Mode (inf)
+	local endgameReady = resolveEndgameTeam(data) ~= nil
 	local awkMatPlan = findAwakenMaterialPlan(data, activeTeam)
+	local medalBoss = (awkMatPlan and awkMatPlan.kind == "farm_raid_boss") and tostring(awkMatPlan.bossKey) or nil
+	local medalBossAllowed = (not strictMode) or (medalBoss ~= nil and getReadyTeamForRaidBoss(data, medalBoss) ~= nil)
 	local needMedalRaid = Config.AwakenFarm.enabled
-		and Config.AwakenFarm.autoFarmMedalBoss
-		and awkMatPlan ~= nil
-		and awkMatPlan.kind == "farm_raid_boss"
+		and (Config.AwakenFarm.autoFarmMedalBoss or endgameReady)
+		and medalBoss ~= nil
+		and medalBossAllowed
 
 	local raidViable = canTryRaidNormal(data)
 	local storyViable = canTryStory(data)
-	local gearProg = (not needMedalRaid and Config.Raid.enabled and raidViable) and findGearProgressionTarget(data, activeTeam) or nil
-	local wantRaid = (needMedalRaid and raidViable) or (Config.Raid.enabled and raidViable and (gearProg == nil or gearProg.mode == "raid"))
+	local hasEligibleRaid = (not strictMode) or (rotBoss ~= nil)
+	local gearProg = (not needMedalRaid and Config.Raid.enabled and raidViable and hasEligibleRaid)
+		and findGearProgressionTarget(data, activeTeam) or nil
+	local wantRaid = (needMedalRaid and raidViable)
+		or (Config.Raid.enabled and raidViable and hasEligibleRaid and (gearProg == nil or gearProg.mode == "raid"))
 
 	if wantRaid then
 		local bossKey = if needMedalRaid
 			then tostring(awkMatPlan.bossKey)
+			elseif strictMode and rotBoss then rotBoss
 			elseif gearProg and gearProg.bossKey then tostring(gearProg.bossKey)
 			else tostring(Config.Raid.bossKey or Raid.BossKey or "raid_gun")
 		local diffId = if needMedalRaid
@@ -3968,6 +4313,9 @@ local function step(myRun: number)
 
 		if needMedalRaid then
 			GameState.status.stageSummary = ("MEDAL %s (%s)"):format(awkMatPlan.charKey, bossKey)
+		elseif strictMode then
+			local rotTarget = math.max(1, tonumber(Config.Raid.rotateWinsPerBoss) or 5)
+			GameState.status.stageSummary = ("RAID %s (%s) [%d/%d]"):format(bossKey, diffName, GameState.raidRotation.winsOnCurrentBoss, rotTarget)
 		elseif gearProg and gearProg.label then
 			GameState.status.stageSummary = ("%s [%s]"):format(gearProg.label, diffName)
 		else
@@ -4054,6 +4402,20 @@ local function step(myRun: number)
 			GameState.status.action = ("Lock +10 gear %s"):format(gearAct.gearId)
 			HUD.Refresh(data, paused)
 			local ok, res = GameBridge.Invoke("Gear", "lock", gearAct.gearId, true)
+			if ok and type(res) == "table" and res.ok then
+				gearSucceeded = true
+			end
+		elseif gearAct.kind == "unlock" then
+			GameState.status.action = ("Unlock replaced +10 gear %s"):format(gearAct.gearId)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Gear", "lock", gearAct.gearId, false)
+			if ok and type(res) == "table" and res.ok then
+				gearSucceeded = true
+			end
+		elseif gearAct.kind == "unequip" then
+			GameState.status.action = ("Unequip replaced gear %s"):format(gearAct.gearId)
+			HUD.Refresh(data, paused)
+			local ok, res = GameBridge.Invoke("Gear", "unequip", gearAct.unequipOwner, gearAct.unequipSlot)
 			if ok and type(res) == "table" and res.ok then
 				gearSucceeded = true
 			end
