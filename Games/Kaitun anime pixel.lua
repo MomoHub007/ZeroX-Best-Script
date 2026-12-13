@@ -37,25 +37,37 @@ local Crests = require(SharedFolder:WaitForChild("Crests"))
 local Raid = require(SharedFolder:WaitForChild("Raid"))
 local Pets = require(SharedFolder:WaitForChild("Pets"))
 
+local function safeRequireAny(folder: Instance, names: { string }, waitSec: number?): any
+	for _, n in ipairs(names) do
+		local child = folder:FindFirstChild(n)
+		if child then
+			local ok, mod = pcall(require, child)
+			if ok then
+				return mod
+			end
+		end
+	end
+	if waitSec and waitSec > 0 and #names > 0 then
+		local child = folder:WaitForChild(names[1], waitSec)
+		if child then
+			local ok, mod = pcall(require, child)
+			if ok then
+				return mod
+			end
+		end
+	end
+	return nil
+end
+
 local GameUI = require(ClientFolder:WaitForChild("UI"))
 local BannerUI = require(ClientFolder:WaitForChild("BannerUI"))
 local TutorialUI = require(ClientFolder:WaitForChild("TutorialUI"))
-local GameClock = require(ClientFolder:WaitForChild("Clock"))
-local GameFX = require(ClientFolder:WaitForChild("FX"))
-local GameMoves = require(ClientFolder:WaitForChild("Moves"))
-local GameItemFX = require(ClientFolder:WaitForChild("ItemFX"))
-local okAssets, GameAssets = pcall(function()
-	return require(ClientFolder:WaitForChild("Assets"))
-end)
-if not okAssets then
-	GameAssets = nil
-end
-local okUIKit, GameUIKit = pcall(function()
-	return require(ClientFolder:WaitForChild("UIKit"))
-end)
-if not okUIKit then
-	GameUIKit = nil
-end
+local GameClock = safeRequireAny(ClientFolder, { "BattleClock", "Clock" }, 3)
+local GameFX = safeRequireAny(ClientFolder, { "PixelEffects", "FX" }, 2)
+local GameMoves = safeRequireAny(ClientFolder, { "Moves" }, 2)
+local GameItemFX = safeRequireAny(ClientFolder, { "GearAbilityEffects", "ItemFX" }, 2)
+local GameAssets = safeRequireAny(ClientFolder, { "Assets" }, 2)
+local GameUIKit = safeRequireAny(ClientFolder, { "UIKit" }, 2)
 
 --------------------------------------------------------------------------------
 -- 2. Config & Persistence
@@ -4265,11 +4277,19 @@ local function step(myRun: number)
 		end
 	end
 
-	-- Priority 4: Sync 4-Role Meta Team (Damage / Tank / Healer / Support)
+	-- Priority 4: Sync 4-Role / Raid Team (always leave Raid/Story back to inf before swapping squad)
 	local swapCd = tonumber(Config.MetaTeam.teamSwapCooldown) or 3.0
 	if Config.MetaTeam.enabled and needsSwap and #optTeam > 0 and (os.clock() - GameState.lastTeamSwapAt >= swapCd) then
+		if GameState.inRaid then
+			GameBridge.Invoke("Raid", "leave")
+			GameState.inRaid = false
+		end
+		if GameState.inStory then
+			GameBridge.Invoke("Story", "leave")
+			GameState.inStory = false
+		end
 		GameState.status.state = "MetaTeam"
-		GameState.status.action = "Updating squad: " .. table.concat(optTeam, ", ")
+		GameState.status.action = "Updating squad in inf: " .. table.concat(optTeam, ", ")
 		HUD.Refresh(data, paused)
 		if GameBridge.Fire("SetTeam", optTeam) then
 			GameState.lastTeamSwapAt = os.clock()
@@ -4332,6 +4352,47 @@ local function step(myRun: number)
 		local wrongBoss = GameState.inRaid and GameState.currentRaidBoss ~= "" and GameState.currentRaidBoss ~= bossKey
 		local wrongDiff = GameState.inRaid and GameState.currentRaidDiff ~= diffId
 		if (not GameState.inRaid or wrongBoss or wrongDiff) and os.clock() >= GameState.cooldowns.raidUntil then
+			-- Before entering Raid or switching Raid boss: ensure we are in Infinite (inf), team is synced, and ALL gear is equipped
+			if not GameState.inRaid or wrongBoss then
+				if Config.MetaTeam.enabled and needsSwap and #optTeam > 0 then
+					if GameState.inRaid then
+						GameBridge.Invoke("Raid", "leave")
+						GameState.inRaid = false
+					end
+					if GameState.inStory then
+						GameBridge.Invoke("Story", "leave")
+						GameState.inStory = false
+					end
+					GameState.status.state = "RaidPrep"
+					GameState.status.action = "Waiting in inf to sync team before " .. bossKey
+					HUD.Refresh(data, paused)
+					return
+				end
+
+				local preEquip = findBestGearAction(data, activeTeam)
+				if preEquip and preEquip.kind == "equip" then
+					if GameState.inRaid then
+						GameBridge.Invoke("Raid", "leave")
+						GameState.inRaid = false
+					end
+					if GameState.inStory then
+						GameBridge.Invoke("Story", "leave")
+						GameState.inStory = false
+					end
+					GameState.status.state = "RaidPrep"
+					GameState.status.action = ("Equip in inf: %s -> %s[%d]"):format(preEquip.gearId, preEquip.charKey, preEquip.slot)
+					HUD.Refresh(data, paused)
+					if preEquip.unequipOwner and preEquip.unequipSlot then
+						GameBridge.Invoke("Gear", "unequip", preEquip.unequipOwner, preEquip.unequipSlot)
+					end
+					local okEq, resEq = GameBridge.Invoke("Gear", "equip", preEquip.charKey, preEquip.slot, preEquip.gearId)
+					if not (okEq and type(resEq) == "table" and resEq.ok) and preEquip.gearId then
+						GameState.cooldowns.gear[preEquip.gearId] = os.clock() + (tonumber(Config.Gear.failureCooldown) or 30)
+					end
+					return
+				end
+			end
+
 			GameState.status.state = needMedalRaid and "AwakenMat" or "RaidFarm"
 			GameState.status.action = needMedalRaid
 				and ("Medal Boss %s for %s"):format(bossKey, awkMatPlan.charKey)
