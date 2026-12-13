@@ -1267,23 +1267,82 @@ local function resolveEndgameTeam(data: { [string]: any }): { string }?
 	return resolved
 end
 
-local function isRaidTeamReady(data: { [string]: any }, unitList: { string }): boolean
+local function isRaidTeamOwned(data: { [string]: any }, unitList: { string }): boolean
 	if type(unitList) ~= "table" or #unitList == 0 then
 		return false
 	end
 	local owned = type(data.owned) == "table" and data.owned or {}
-	local evo = type(data.evo) == "table" and data.evo or {}
 	for _, charKey in ipairs(unitList) do
 		local def = Defs.Chars and Defs.Chars[charKey]
 		if type(charKey) ~= "string" or owned[charKey] == nil or not def then
 			return false
 		end
+	end
+	return true
+end
+
+local function isRaidTeamReady(data: { [string]: any }, unitList: { string }): boolean
+	if not isRaidTeamOwned(data, unitList) then
+		return false
+	end
+	local evo = type(data.evo) == "table" and data.evo or {}
+	for _, charKey in ipairs(unitList) do
+		local def = Defs.Chars and Defs.Chars[charKey]
 		-- Must be Awakened (evo == true) for every unit that has an evolved form
-		if def.evolved ~= nil and evo[charKey] ~= true then
+		if def and def.evolved ~= nil and evo[charKey] ~= true then
 			return false
 		end
 	end
 	return true
+end
+
+-- Collects all heroes belonging to any Raid team whose 4 heroes are fully owned (unawakened prioritized first for immediate building)
+local function getOwnedRaidTeamUnits(data: { [string]: any }): { string }
+	local unawakened: { string } = {}
+	local awakened: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local evo = type(data.evo) == "table" and data.evo or {}
+	local teamsMap = type(Config.Raid.raidTeams) == "table" and Config.Raid.raidTeams or nil
+	if not teamsMap then
+		return unawakened
+	end
+	local order = type(Config.Raid.raidRotationOrder) == "table" and Config.Raid.raidRotationOrder or { "raid_gun", "rb_golem", "rb_twin" }
+	local function scanBoss(bKey: string)
+		local variants = teamsMap[bKey]
+		if type(variants) ~= "table" then
+			return
+		end
+		for _, candidate in ipairs(variants) do
+			if type(candidate) == "table" and isRaidTeamOwned(data, candidate) then
+				for _, k in ipairs(candidate) do
+					if not seen[k] then
+						seen[k] = true
+						local def = Defs.Chars and Defs.Chars[k]
+						if def and def.evolved ~= nil and evo[k] ~= true then
+							table.insert(unawakened, k)
+						else
+							table.insert(awakened, k)
+						end
+					end
+				end
+				break -- Build the highest-priority owned variant for this Raid boss
+			end
+		end
+	end
+	for _, bKey in ipairs(order) do
+		if type(bKey) == "string" then
+			scanBoss(bKey)
+		end
+	end
+	for bKey in pairs(teamsMap) do
+		if type(bKey) == "string" then
+			scanBoss(bKey)
+		end
+	end
+	for _, k in ipairs(awakened) do
+		table.insert(unawakened, k)
+	end
+	return unawakened
 end
 
 local function getReadyTeamForRaidBoss(data: { [string]: any }, bossKey: string): { string }?
@@ -4023,9 +4082,15 @@ local function findAwakenMaterialPlan(data: { [string]: any }, team: { string })
 	local ownedMap = type(data.owned) == "table" and data.owned or {}
 	local ore = tonumber(data.ore) or 0
 
-	-- Check active team first, then any owned forceUnits
+	-- Prioritize any owned Raid teams first (so they get Awakened & ready for Raid immediately), then active team, then forceUnits
 	local candidates: { string } = {}
 	local seen: { [string]: boolean } = {}
+	for _, k in ipairs(getOwnedRaidTeamUnits(data)) do
+		if not seen[k] then
+			seen[k] = true
+			table.insert(candidates, k)
+		end
+	end
 	for _, k in ipairs(team) do
 		if not seen[k] then
 			seen[k] = true
@@ -4069,13 +4134,33 @@ local function findAwakenMaterialPlan(data: { [string]: any }, team: { string })
 end
 
 local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolean
-	if not Config.PowerUp.enabled or #team == 0 then
+	if not Config.PowerUp.enabled then
+		return false
+	end
+
+	-- Build unified target list: owned Raid team heroes first (to awaken & unlock Raids immediately), then active team
+	local raidBuildUnits = getOwnedRaidTeamUnits(data)
+	local buildTargets: { string } = {}
+	local seenBuild: { [string]: boolean } = {}
+	for _, k in ipairs(raidBuildUnits) do
+		if not seenBuild[k] then
+			seenBuild[k] = true
+			table.insert(buildTargets, k)
+		end
+	end
+	for _, k in ipairs(team) do
+		if not seenBuild[k] then
+			seenBuild[k] = true
+			table.insert(buildTargets, k)
+		end
+	end
+	if #buildTargets == 0 then
 		return false
 	end
 
 	-- 1. Dupe level-up
 	if Config.PowerUp.autoDupes and type(data.dupes) == "table" then
-		for _, charKey in ipairs(team) do
+		for _, charKey in ipairs(buildTargets) do
 			if (tonumber(data.dupes[charKey]) or 0) > 0 then
 				GameState.status.state = "PowerUp"
 				GameState.status.action = "Dupe level-up: " .. charKey
@@ -4089,7 +4174,7 @@ local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolea
 
 	-- 1.5. Auto-craft Awakening Medal with Ore when available
 	if Config.AwakenFarm.enabled and Config.AwakenFarm.autoCraftMedal then
-		local awkPlan = findAwakenMaterialPlan(data, team)
+		local awkPlan = findAwakenMaterialPlan(data, buildTargets)
 		if awkPlan and awkPlan.kind == "craftmedal" then
 			GameState.status.state = "AwakenMat"
 			GameState.status.action = ("Craft Medal: %s (%d Ore)"):format(awkPlan.charKey, awkPlan.oreCost)
@@ -4103,7 +4188,7 @@ local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolea
 	-- 2. Evolve if eligible
 	if Config.PowerUp.autoEvolve then
 		local evoMap = type(data.evo) == "table" and data.evo or {}
-		for _, charKey in ipairs(team) do
+		for _, charKey in ipairs(buildTargets) do
 			if evoMap[charKey] ~= true and Defs.Chars and Defs.Chars[charKey] and Defs.Chars[charKey].evolved then
 				local canEvo = false
 				if type(Defs.AwakenNeeds) == "function" then
@@ -4130,27 +4215,52 @@ local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolea
 		end
 	end
 
-	-- 3. Scroll level-up
+	-- 3. Scroll level-up: prioritize unawakened Raid team heroes first, then lowest-level unit in buildTargets
 	if Config.PowerUp.autoScrolls and type(data.scrolls) == "table" then
+		local evoMap = type(data.evo) == "table" and data.evo or {}
+		local lvMap = type(data.lv) == "table" and data.lv or {}
 		for _, scrollKind in ipairs({ "m", "l", "s" }) do
 			local count = tonumber(data.scrolls[scrollKind]) or 0
 			if count > 0 then
-				-- Pick lowest-level unit on active team
-				local targetKey = team[1]
+				local targetKey: string? = nil
 				local lowestLv = math.huge
-				local lvMap = type(data.lv) == "table" and data.lv or {}
-				for _, charKey in ipairs(team) do
-					local lv = tonumber(lvMap[charKey]) or 1
-					if lv < lowestLv then
-						lowestLv = lv
-						targetKey = charKey
+				-- 3A. First level up unawakened heroes from owned Raid teams so they hit Awakening level ASAP
+				for _, charKey in ipairs(raidBuildUnits) do
+					local def = Defs.Chars and Defs.Chars[charKey]
+					if def and def.evolved ~= nil and evoMap[charKey] ~= true then
+						local lv = tonumber(lvMap[charKey]) or 1
+						local needLv = 999
+						if type(Defs.AwakenReq) == "function" then
+							local okR, req = pcall(Defs.AwakenReq, charKey)
+							if okR and type(req) == "table" and tonumber(req.lv) then
+								needLv = tonumber(req.lv) :: number
+							end
+						end
+						if lv < needLv and lv < lowestLv then
+							lowestLv = lv
+							targetKey = charKey
+						end
 					end
 				end
-				GameState.status.state = "PowerUp"
-				GameState.status.action = ("Scroll (%s) -> %s"):format(scrollKind, targetKey)
-				local ok, res = GameBridge.Invoke("Level", "scroll", targetKey, scrollKind, math.min(count, 5))
-				if ok and type(res) == "table" and res.ok then
-					return true
+				-- 3B. Otherwise pick lowest-level unit across buildTargets (active team + owned Raid teams)
+				if not targetKey then
+					targetKey = buildTargets[1]
+					lowestLv = math.huge
+					for _, charKey in ipairs(buildTargets) do
+						local lv = tonumber(lvMap[charKey]) or 1
+						if lv < lowestLv then
+							lowestLv = lv
+							targetKey = charKey
+						end
+					end
+				end
+				if targetKey then
+					GameState.status.state = "PowerUp"
+					GameState.status.action = ("Scroll (%s) -> %s"):format(scrollKind, targetKey)
+					local ok, res = GameBridge.Invoke("Level", "scroll", targetKey, scrollKind, math.min(count, 5))
+					if ok and type(res) == "table" and res.ok then
+						return true
+					end
 				end
 			end
 		end
