@@ -406,7 +406,7 @@ local DefaultConfig = {
 			},
 			rb_twin = {
 				{ "knight", "herox", "soulking", "goddess" },   -- Best Team (MrGuider Standard Meta)
-				{ "moonfang", "herox", "soulking", "goddess" }, -- Secondary 1 (MrGuider Speed Swap)
+				{ "moonfang", "herox", "lioness", "goddess" }, -- Secondary 1 (MrGuider Speed Swap)
 				{ "knight", "herox", "golden", "scientist" },   -- Secondary 2 (MrGuider No-Divine Abyss)
 				{ "brawler", "watergod", "curse", "braid" },    -- Secondary 3 (MrGuider Budget Team)
 			},
