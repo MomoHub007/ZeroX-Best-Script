@@ -62,6 +62,9 @@ end
 local GameUI = require(ClientFolder:WaitForChild("UI"))
 local BannerUI = require(ClientFolder:WaitForChild("BannerUI"))
 local TutorialUI = require(ClientFolder:WaitForChild("TutorialUI"))
+local BossRush = safeRequireAny(SharedFolder, { "BossRush" }, 2)
+local ServerClock = safeRequireAny(SharedFolder, { "ServerClock" }, 2)
+local BossRushUI = safeRequireAny(ClientFolder, { "BossRushUI" }, 2)
 local GameClock = safeRequireAny(ClientFolder, { "BattleClock", "Clock" }, 3)
 local GameFX = safeRequireAny(ClientFolder, { "PixelEffects", "FX" }, 2)
 local GameMoves = safeRequireAny(ClientFolder, { "Moves" }, 2)
@@ -98,6 +101,20 @@ local DefaultConfig = {
 	},
 	Claim = {
 		enabled = true,
+	},
+	Codes = {
+		enabled = true,
+		checkInterval = 15,
+		-- Active codes & minimum account level requirements (supports either { code = "...", minLevel = N } or plain "CODE")
+		list = {
+			{ code = "40KCCU", minLevel = 1 },
+			{ code = "60KCCU", minLevel = 15 },
+			{ code = "50KCCU", minLevel = 30 },
+			{ code = "100KCCU", minLevel = 40 },
+			{ code = "150KCCU", minLevel = 50 },
+			{ code = "200KCCU", minLevel = 50 },
+			{ code = "310KCCU", minLevel = 55 },
+		},
 	},
 	MetaTeam = {
 		enabled = true,
@@ -387,12 +404,12 @@ local DefaultConfig = {
 		adaptiveDifficulty = true,
 		powerSafetyRatio = 0.95,
 		lossesToStepDown = 1,
-		winsToStepUp = 5,
+		winsToStepUp = 10,
 		-- After stepping down, never step back up until team power increases by at least +10%
 		stepUpPowerGrowth = 1.10,
 		-- Strict Raid Team Rotation (MrGuider): NEVER enter any Raid unless all 4 heroes of its team are owned AND Awakened
 		strictRaidTeams = true,
-		rotateWinsPerBoss = 5,
+		rotateWinsPerBoss = 10,
 		raidRotationOrder = { "raid_gun", "rb_golem", "rb_twin" },
 		raidTeams = {
 			raid_gun = {
@@ -415,6 +432,19 @@ local DefaultConfig = {
 		gearProgression = true,
 		raidAuto = true,
 		retryCooldown = 10,
+	},
+	BossRush = {
+		enabled = true,
+		-- "bijuu" = Tailed Beast Rush (10 bosses back-to-back, 1h cooldown, Beast Egg + Gems/Ore/Crest bonus)
+		rushId = "bijuu",
+		-- 10 = Continue through all 10 bosses (set 1..9 to Quit & Bank early after that boss)
+		maxBoss = 10,
+		autoContinue = true,
+		-- Minimum team power ratio relative to Boss 1 recommended power (41,500 * 0.90 = ~37,350)
+		powerSafetyRatio = 0.90,
+		-- Backoff after a Boss Rush defeat (seconds: 1200 = 20 minutes)
+		lossCooldown = 1200,
+		retryCooldown = 15,
 	},
 	HUD = {
 		enabled = true,
@@ -976,8 +1006,16 @@ end
 local GameState = {
 	inStory = false,
 	inRaid = false,
+	inBossRush = false,
+	bossRushPrepping = false,
+	bossRushPrepUntil = 0,
+	bossRushTriggerPower = 0,
+	bossRushStartedAt = 0,
+	raidPrepUntil = 0,
+	raidStartedAt = 0,
 	currentRaidBoss = "",
 	currentRaidDiff = 1,
+	currentRushBoss = 0,
 	currentStage = 0,
 	currentDiff = 1,
 	lastBattleAt = 0,
@@ -990,6 +1028,7 @@ local GameState = {
 		pet = {} :: { [string]: number },
 		rollUntil = 0,
 		raidUntil = 0,
+		rushUntil = 0,
 	},
 	raidAdaptive = {
 		maxSafeDiff = {} :: { [string]: number },
@@ -1008,6 +1047,15 @@ local GameState = {
 		raidNormalFailedPower = 0,
 		storyFailedUntil = 0,
 		storyFailedPower = 0,
+		bossRushFailedUntil = 0,
+		bossRushFailedPower = 0,
+	},
+	codes = {
+		done = {} :: { [string]: boolean },
+		lockedUntilLevel = {} :: { [string]: number },
+		retryAfter = {} :: { [string]: number },
+		lastCheckAt = 0,
+		lastCheckedLevel = 0,
 	},
 	stats = {
 		clears = 0,
@@ -1064,11 +1112,13 @@ function GameState.AttachListeners(maid: any)
 				if type(payload.story) == "table" then
 					GameState.inStory = true
 					GameState.inRaid = false
+					GameState.inBossRush = false
 					GameState.currentStage = tonumber(payload.story.stage) or GameState.currentStage
 					GameState.currentDiff = tonumber(payload.story.diff) or GameState.currentDiff
 				elseif payload.raid ~= nil or payload.mode == "raid" then
 					GameState.inRaid = true
 					GameState.inStory = false
+					GameState.inBossRush = false
 					if type(payload.raid) == "table" then
 						if tonumber(payload.raid.diff) then
 							GameState.currentRaidDiff = tonumber(payload.raid.diff) :: number
@@ -1080,10 +1130,51 @@ function GameState.AttachListeners(maid: any)
 							end
 						end
 					end
+				elseif payload.rush ~= nil or payload.mode == "rush" then
+					GameState.inBossRush = true
+					GameState.inRaid = false
+					GameState.inStory = false
+					if type(payload.rush) == "table" and tonumber(payload.rush.idx) then
+						GameState.currentRushBoss = tonumber(payload.rush.idx) :: number
+					end
 				else
 					GameState.inStory = false
-					GameState.inRaid = false
+					if (os.clock() - GameState.raidStartedAt) >= 4 then
+						GameState.inRaid = false
+					end
+					if (os.clock() - GameState.bossRushStartedAt) >= 4 then
+						GameState.inBossRush = false
+					end
 				end
+			elseif kind == "rushwin" and type(payload) == "table" then
+				GameState.stats.clears += 1
+				GameState.lastBattleAt = os.clock()
+				local beatenIdx = tonumber(payload.idx) or GameState.currentRushBoss
+				GameState.currentRushBoss = beatenIdx
+				if Config.BossRush.enabled and Config.BossRush.autoContinue then
+					local maxBoss = math.clamp(tonumber(Config.BossRush.maxBoss) or 10, 1, 10)
+					local actVerb = (beatenIdx >= maxBoss and beatenIdx < 10) and "quit" or "continue"
+					task.defer(function()
+						GameBridge.Invoke("Rush", actVerb)
+					end)
+				end
+			elseif kind == "rushend" then
+				GameState.inBossRush = false
+				GameState.currentRushBoss = 0
+				local curData = GameState.GetData()
+				local curPow = curData and getTeamPowerSafe(curData) or 0
+				local wonAll = type(payload) == "table" and (payload.win == true or payload.won == true or payload.clear == true or payload.reason == "clear")
+				if wonAll then
+					GameState.fallback.bossRushFailedUntil = 0
+					GameState.cooldowns.rushUntil = os.clock() + (tonumber(Config.BossRush.retryCooldown) or 15)
+				else
+					-- Defeat / incomplete run does not trigger the 1h clear cooldown; back off 20 minutes
+					local lossCd = tonumber(Config.BossRush.lossCooldown) or 1200
+					GameState.fallback.bossRushFailedUntil = os.clock() + lossCd
+					GameState.fallback.bossRushFailedPower = curPow
+					GameState.cooldowns.rushUntil = os.clock() + (tonumber(Config.BossRush.retryCooldown) or 15)
+				end
+				logDebug("Boss Rush ended -> returning to Raid/Story rotation")
 			elseif kind == "cleared" then
 				GameState.stats.clears += 1
 			elseif kind == "storyend" and type(payload) == "table" then
@@ -1389,6 +1480,41 @@ local function getEligibleRaids(data: { [string]: any }): { { bossKey: string, t
 		end
 	end
 	return eligible
+end
+
+local function pickBossRushTeam(data: { [string]: any }): { string }?
+	-- 1. Prefer Endgame Team ONLY when all 4 units are owned AND Awakened
+	local eg = resolveEndgameTeam(data)
+	if eg and isRaidTeamReady(data, eg) then
+		return eg
+	end
+	-- 2. Otherwise prefer an already-ready Awakened Raid team (avoids downgrading from a 50k+ Awakened Raid squad to an unawakened squad)
+	local eligible = getEligibleRaids(data)
+	if #eligible > 0 then
+		-- If currently wearing one of the eligible Raid teams, keep it (zero team swap!)
+		local curTeam = type(data.team) == "table" and data.team or {}
+		local curSet: { [string]: boolean } = {}
+		for _, k in ipairs(curTeam) do
+			curSet[k] = true
+		end
+		for _, entry in ipairs(eligible) do
+			if #entry.team == #curTeam and #curTeam > 0 then
+				local allMatch = true
+				for _, k in ipairs(entry.team) do
+					if not curSet[k] then
+						allMatch = false
+						break
+					end
+				end
+				if allMatch then
+					return entry.team
+				end
+			end
+		end
+		return eligible[1].team
+	end
+	-- 3. Fallback: standard MetaTeam (nil -> buildOptimalMetaTeam uses Endgame/forceUnits/roles)
+	return nil
 end
 
 local function pickRotatedRaid(data: { [string]: any }): (string?, { string }?)
@@ -3570,7 +3696,9 @@ local function friendlyModeLabel(state: string, paused: boolean): string
 	if paused then
 		return "Paused • Idle"
 	end
-	if state == "RaidPush" or state == "InRaid" then
+	if state == "BossRush" or state == "InBossRush" or state == "BossRushPrep" then
+		return "Boss Rush • Online"
+	elseif state == "RaidPush" or state == "InRaid" or state == "RaidFarm" or state == "RaidPrep" then
 		return "Auto Raid • Online"
 	elseif state == "StoryPush" or state == "InBattle" then
 		return "Auto Story • Online"
@@ -3850,6 +3978,15 @@ local function ensureGameSettings(data: { [string]: any })
 		appliedSettingAt.raidAuto = now
 		GameBridge.Fire("Setting", "raidAuto", true)
 	end
+	if Config.BossRush.enabled and Config.BossRush.autoContinue and (tonumber(Config.BossRush.maxBoss) or 10) >= 10 and (now - (appliedSettingAt.rushAuto or 0) >= retryCooldown) then
+		local opts = type(data.opts) == "table" and data.opts or nil
+		if not opts or opts.rushAuto == false then
+			appliedSettingAt.rushAuto = now
+			data.opts = data.opts or {}
+			data.opts.rushAuto = true
+			GameBridge.Fire("Setting", "opt", { "rushAuto", true })
+		end
+	end
 	if Config.Gear.enabled and Config.Gear.syncGameAutoKeep and (now - (appliedSettingAt.autokeep or 0) >= 30) then
 		local ak = type(data.autoKeep) == "table" and data.autoKeep or nil
 		local legStr = ak and tostring(ak.legendary or "") or "SABCD"
@@ -3949,7 +4086,73 @@ local function pickAdaptiveRaidDiff(data: { [string]: any }, bossKey: string): n
 	return math.clamp(chosenDiff, 1, maxD)
 end
 
+local function isBossRushReady(data: { [string]: any }): boolean
+	if not Config.BossRush.enabled or not BossRush or BossRush.Locked == true then
+		return false
+	end
+	local now = os.clock()
+	if now < GameState.cooldowns.rushUntil then
+		return false
+	end
+	local power = getTeamPowerSafe(data)
+	-- Check Boss 1 recommended power gate so weak teams don't die on Boss 1 repeatedly
+	local rushId = tostring(Config.BossRush.rushId or "bijuu")
+	local rec1 = 41500
+	if type(BossRush.Rush) == "function" and type(BossRush.RecPower) == "function" then
+		local okObj, rushObj = pcall(BossRush.Rush, rushId)
+		if okObj and type(rushObj) == "table" then
+			local okRec, val = pcall(BossRush.RecPower, rushObj, 1)
+			if okRec and type(val) == "number" and val > 0 then
+				rec1 = val
+			end
+		end
+	end
+	local ratio = tonumber(Config.BossRush.powerSafetyRatio) or 0.90
+	if power < rec1 * ratio then
+		return false
+	end
+	-- After a defeat in Boss Rush, strictly wait the full lossCooldown (default 20 minutes) before retrying
+	if now < GameState.fallback.bossRushFailedUntil then
+		return false
+	end
+	local restLeft = math.huge
+	if BossRushUI and type(BossRushUI.RestLeft) == "function" then
+		local okR, v = pcall(BossRushUI.RestLeft)
+		if okR and type(v) == "number" then
+			restLeft = v
+		end
+	elseif type(BossRush.RestLeft) == "function" then
+		local nowTs = (ServerClock and type(ServerClock.Now) == "function" and ServerClock.Now()) or os.time()
+		local okR, v = pcall(BossRush.RestLeft, data.rushClearAt, nowTs)
+		if okR and type(v) == "number" then
+			restLeft = v
+		end
+	end
+	return restLeft <= 0
+end
+
+local function isInBossRushNow(): boolean
+	if GameState.inBossRush then
+		return true
+	end
+	if (os.clock() - GameState.bossRushStartedAt) < 4 then
+		return true
+	end
+	if BossRushUI and type(BossRushUI.InRush) == "function" then
+		local ok, v = pcall(BossRushUI.InRush)
+		if ok and v == true then
+			GameState.inBossRush = true
+			return true
+		end
+	end
+	return false
+end
+
 local function canTryRaidNormal(data: { [string]: any }): boolean
+	-- Never abort Raid eligibility mid-prep while gear is being moved onto the new Raid squad
+	if os.clock() < GameState.raidPrepUntil then
+		return true
+	end
 	local power = getTeamPowerSafe(data)
 	local normalRec = (Raid.Diffs and Raid.Diffs[1] and tonumber(Raid.Diffs[1].rec)) or 20000
 	-- If team power is well below Normal Raid recommendation, farm Story/Infinite first
@@ -4138,6 +4341,69 @@ local function findAwakenMaterialPlan(data: { [string]: any }, team: { string })
 	return nil
 end
 
+local function tryRedeemNextCode(data: { [string]: any }): boolean
+	if not Config.Codes or not Config.Codes.enabled or type(Config.Codes.list) ~= "table" then
+		return false
+	end
+	local now = os.clock()
+	local lv = tonumber(data.level) or 1
+	local interval = tonumber(Config.Codes.checkInterval) or 15
+	-- Run immediately when player levels up, otherwise throttle by checkInterval
+	if lv <= GameState.codes.lastCheckedLevel and (now - GameState.codes.lastCheckAt) < interval then
+		return false
+	end
+	GameState.codes.lastCheckAt = now
+	GameState.codes.lastCheckedLevel = lv
+
+	for _, entry in ipairs(Config.Codes.list) do
+		local rawCode = if type(entry) == "table" then entry.code elseif type(entry) == "string" then entry else nil
+		if type(rawCode) == "string" and rawCode ~= "" then
+			local code = string.upper(rawCode)
+			local minLv = if type(entry) == "table" then (tonumber(entry.minLevel) or 1) else 1
+			local dynamicMin = GameState.codes.lockedUntilLevel[code] or 1
+			local reqLv = math.max(minLv, dynamicMin)
+			local retryAt = GameState.codes.retryAfter[code] or 0
+
+			if not GameState.codes.done[code] and lv >= reqLv and now >= retryAt then
+				GameState.status.state = "Codes"
+				GameState.status.action = "Redeeming code: " .. code
+				HUD.Refresh(data, paused)
+				local ok, res = GameBridge.Invoke("Code", code)
+				if ok and type(res) == "table" then
+					if res.ok then
+						GameState.codes.done[code] = true
+						GameState.codes.lastCheckAt = 0 -- Allow redeeming next eligible code on the following tick
+						logDebug("Redeemed code: " .. code)
+					else
+						local msg = string.lower(tostring(res.msg or ""))
+						local parsedLv = tonumber(string.match(msg, "level%s*(%d+)") or string.match(msg, "lv%.?%s*(%d+)"))
+						if parsedLv and parsedLv > lv then
+							GameState.codes.lockedUntilLevel[code] = parsedLv
+							logDebug(("Code %s requires Lv.%d (current Lv.%d) — will auto-redeem when reached"):format(code, parsedLv, lv))
+						elseif string.find(msg, "already", 1, true)
+							or string.find(msg, "used", 1, true)
+							or string.find(msg, "claim", 1, true)
+							or string.find(msg, "expir", 1, true)
+							or string.find(msg, "invalid", 1, true)
+							or string.find(msg, "unknown", 1, true)
+							or string.find(msg, "not found", 1, true)
+						then
+							GameState.codes.done[code] = true
+							GameState.codes.lastCheckAt = 0
+						else
+							GameState.codes.retryAfter[code] = now + 60
+						end
+					end
+				else
+					GameState.codes.retryAfter[code] = now + 60
+				end
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolean
 	if not Config.PowerUp.enabled then
 		return false
@@ -4283,6 +4549,28 @@ local function step(myRun: number)
 		return
 	end
 
+	-- Priority 0 Check: Boss Rush (Tailed Beast Rush) preempts Raid/Story as soon as cooldown is 0
+	-- Keep wantBossRush latched during BossRushPrep so temporary power dip during SetTeam -> Gear equip never causes team ping-pong
+	local inBossRushNow = isInBossRushNow()
+	local nowStep = os.clock()
+	if GameState.bossRushPrepping and not inBossRushNow and nowStep >= GameState.bossRushPrepUntil then
+		-- Prep timed out without entering Boss Rush -> apply backoff so we never re-trigger immediately
+		GameState.bossRushPrepping = false
+		GameState.bossRushPrepUntil = 0
+		local lossCd = tonumber(Config.BossRush.lossCooldown) or 1200
+		GameState.fallback.bossRushFailedUntil = nowStep + lossCd
+		GameState.fallback.bossRushFailedPower = math.max(getTeamPowerSafe(data), GameState.bossRushTriggerPower, 41500)
+	end
+	local preppingBossRush = (not inBossRushNow) and GameState.bossRushPrepping and (nowStep < GameState.bossRushPrepUntil)
+	local bossRushReadyNow = (not inBossRushNow) and (not preppingBossRush) and isBossRushReady(data)
+	if bossRushReadyNow then
+		GameState.bossRushPrepping = true
+		GameState.bossRushPrepUntil = nowStep + 25
+		GameState.bossRushTriggerPower = getTeamPowerSafe(data)
+		preppingBossRush = true
+	end
+	local wantBossRush = Config.BossRush.enabled and (inBossRushNow or preppingBossRush or bossRushReadyNow)
+
 	-- Strict Raid Team Rotation (MrGuider): only enter a Raid if all 4 heroes of its recommended team are owned & Awakened
 	local strictMode = Config.Raid.strictRaidTeams == true
 	local rotBoss: string? = nil
@@ -4304,12 +4592,14 @@ local function step(myRun: number)
 	local raidViablePre = canTryRaidNormal(data)
 	local gearPre = (not needMedalPre and Config.Raid.enabled and raidViablePre and (not strictMode or rotBoss ~= nil))
 		and findGearProgressionTarget(data, curTeamRaw) or nil
-	local wantRaidPre = if strictMode
+	local wantRaidPre = (not wantBossRush) and (if strictMode
 		then ((needMedalPre and raidViablePre) or (Config.Raid.enabled and raidViablePre and rotBoss ~= nil and (gearPre == nil or gearPre.mode == "raid")))
-		else ((needMedalPre and raidViablePre) or (Config.Raid.enabled and raidViablePre and (gearPre == nil or gearPre.mode == "raid")))
+		else ((needMedalPre and raidViablePre) or (Config.Raid.enabled and raidViablePre and (gearPre == nil or gearPre.mode == "raid"))))
 
 	local overridePinnedTeam: { string }? = nil
-	if wantRaidPre then
+	if wantBossRush then
+		overridePinnedTeam = pickBossRushTeam(data)
+	elseif wantRaidPre then
 		if needMedalPre and medalBossTeamPre then
 			overridePinnedTeam = medalBossTeamPre
 		elseif strictMode and rotTeam then
@@ -4392,9 +4682,14 @@ local function step(myRun: number)
 		end
 	end
 
-	-- Priority 4: Sync 4-Role / Raid Team (always leave Raid/Story back to inf before swapping squad)
+	-- Priority 3.5: Auto Redeem Codes when account level meets requirements
+	if tryRedeemNextCode(data) then
+		return
+	end
+
+	-- Priority 4: Sync 4-Role / Raid / BossRush Team (always leave Raid/Story back to inf before swapping squad; never interrupt active Boss Rush)
 	local swapCd = tonumber(Config.MetaTeam.teamSwapCooldown) or 3.0
-	if Config.MetaTeam.enabled and needsSwap and #optTeam > 0 and (os.clock() - GameState.lastTeamSwapAt >= swapCd) then
+	if Config.MetaTeam.enabled and not inBossRushNow and needsSwap and #optTeam > 0 and (os.clock() - GameState.lastTeamSwapAt >= swapCd) then
 		if GameState.inRaid then
 			GameBridge.Invoke("Raid", "leave")
 			GameState.inRaid = false
@@ -4417,6 +4712,96 @@ local function step(myRun: number)
 		return
 	end
 
+	-- Priority 4.4: Auto Boss Rush (Tailed Beast Rush) — preempts Raid/Story whenever cooldown is 0
+	if wantBossRush then
+		local rushId = tostring(Config.BossRush.rushId or "bijuu")
+		if inBossRushNow then
+			local rushStalled = GameState.lastBattleAt > 0 and (os.clock() - GameState.lastBattleAt > Config.Runtime.battleStallTimeout)
+			if rushStalled then
+				logWarn("Boss Rush stalled — requesting Resync")
+				GameBridge.Fire("Resync")
+				GameState.inBossRush = false
+			end
+			GameState.status.state = "InBossRush"
+			GameState.status.stageSummary = ("BOSS RUSH (%d/10)"):format(math.max(1, GameState.currentRushBoss))
+			GameState.status.action = "Fighting Tailed Beast Rush..."
+		else
+			-- Prep team & equip all gear cleanly in inf before starting Boss Rush
+			if GameState.inRaid then
+				GameBridge.Invoke("Raid", "leave")
+				GameState.inRaid = false
+			end
+			if GameState.inStory then
+				GameBridge.Invoke("Story", "leave")
+				GameState.inStory = false
+			end
+			if Config.MetaTeam.enabled and needsSwap and #optTeam > 0 then
+				GameState.status.state = "BossRushPrep"
+				GameState.status.stageSummary = "BOSS RUSH (Prep)"
+				GameState.status.action = "Waiting in inf to sync team before Boss Rush"
+				HUD.Refresh(data, paused)
+				return
+			end
+			local preRushEquip = findBestGearAction(data, activeTeam)
+			if preRushEquip and preRushEquip.kind == "equip" then
+				GameState.bossRushPrepUntil = os.clock() + 25
+				GameState.status.state = "BossRushPrep"
+				GameState.status.stageSummary = "BOSS RUSH (Prep)"
+				GameState.status.action = ("Equip in inf: %s -> %s[%d]"):format(preRushEquip.gearId, preRushEquip.charKey, preRushEquip.slot)
+				HUD.Refresh(data, paused)
+				if preRushEquip.unequipOwner and preRushEquip.unequipSlot then
+					GameBridge.Invoke("Gear", "unequip", preRushEquip.unequipOwner, preRushEquip.unequipSlot)
+				end
+				local okEq, resEq = GameBridge.Invoke("Gear", "equip", preRushEquip.charKey, preRushEquip.slot, preRushEquip.gearId)
+				if not (okEq and type(resEq) == "table" and resEq.ok) and preRushEquip.gearId then
+					GameState.cooldowns.gear[preRushEquip.gearId] = os.clock() + (tonumber(Config.Gear.failureCooldown) or 30)
+				end
+				return
+			end
+
+			-- Final power check after team & gear are fully equipped in inf (prevents weak team ping-pong)
+			GameState.bossRushPrepping = false
+			GameState.bossRushPrepUntil = 0
+			local finalPow = getTeamPowerSafe(data)
+			local rec1Final = 41500
+			if BossRush and type(BossRush.Rush) == "function" and type(BossRush.RecPower) == "function" then
+				local okObj, rObj = pcall(BossRush.Rush, rushId)
+				if okObj and type(rObj) == "table" then
+					local okRec, val = pcall(BossRush.RecPower, rObj, 1)
+					if okRec and type(val) == "number" and val > 0 then
+						rec1Final = val
+					end
+				end
+			end
+			local ratioFinal = tonumber(Config.BossRush.powerSafetyRatio) or 0.90
+			if finalPow < rec1Final * ratioFinal then
+				local lossCd = tonumber(Config.BossRush.lossCooldown) or 1200
+				GameState.fallback.bossRushFailedUntil = os.clock() + lossCd
+				-- Record max of both teams' power so switching back to the Raid team cannot falsely trigger the +10% early reset
+				GameState.fallback.bossRushFailedPower = math.max(finalPow, GameState.bossRushTriggerPower, rec1Final * ratioFinal)
+				logDebug(("BossRush team power (%d) < threshold (%d) after gear prep -> backing off %ds"):format(math.floor(finalPow), math.floor(rec1Final * ratioFinal), lossCd))
+				return
+			end
+
+			GameState.status.state = "BossRush"
+			GameState.status.stageSummary = "BOSS RUSH (1/10)"
+			GameState.status.action = "Starting Tailed Beast Rush..."
+			HUD.Refresh(data, paused)
+			local okStart, resStart = GameBridge.Invoke("Rush", "start", rushId)
+			if okStart and type(resStart) == "table" and resStart.ok then
+				GameState.inBossRush = true
+				GameState.bossRushStartedAt = os.clock()
+				GameState.currentRushBoss = 1
+				GameState.inRaid = false
+				GameState.inStory = false
+				GameState.lastBattleAt = os.clock()
+				return
+			else
+				GameState.cooldowns.rushUntil = os.clock() + (tonumber(Config.BossRush.retryCooldown) or 15)
+			end
+		end
+	end
+
 	-- Priority 4.5: Tier 1 = Raid (strict team rotation if enabled) -> Tier 2 = Latest Story -> Tier 3 = Infinite Mode (inf)
 	local endgameReady = resolveEndgameTeam(data) ~= nil
 	local awkMatPlan = findAwakenMaterialPlan(data, activeTeam)
@@ -4430,12 +4815,14 @@ local function step(myRun: number)
 	local raidViable = canTryRaidNormal(data)
 	local storyViable = canTryStory(data)
 	local hasEligibleRaid = (not strictMode) or (rotBoss ~= nil)
-	local gearProg = (not needMedalRaid and Config.Raid.enabled and raidViable and hasEligibleRaid)
+	local gearProg = (not wantBossRush and not needMedalRaid and Config.Raid.enabled and raidViable and hasEligibleRaid)
 		and findGearProgressionTarget(data, activeTeam) or nil
-	local wantRaid = (needMedalRaid and raidViable)
-		or (Config.Raid.enabled and raidViable and hasEligibleRaid and (gearProg == nil or gearProg.mode == "raid"))
+	local wantRaid = (not wantBossRush) and ((needMedalRaid and raidViable)
+		or (Config.Raid.enabled and raidViable and hasEligibleRaid and (gearProg == nil or gearProg.mode == "raid")))
 
-	if wantRaid then
+	if wantBossRush then
+		-- Active Boss Rush: skip Raid/Story/Infinite dispatch and continue to background PowerUp/Pet/Crest
+	elseif wantRaid then
 		local bossKey = if needMedalRaid
 			then tostring(awkMatPlan.bossKey)
 			elseif strictMode and rotBoss then rotBoss
@@ -4470,6 +4857,7 @@ local function step(myRun: number)
 			-- Before entering Raid or switching Raid boss: ensure we are in Infinite (inf), team is synced, and ALL gear is equipped
 			if not GameState.inRaid or wrongBoss then
 				if Config.MetaTeam.enabled and needsSwap and #optTeam > 0 then
+					GameState.raidPrepUntil = os.clock() + 25
 					if GameState.inRaid then
 						GameBridge.Invoke("Raid", "leave")
 						GameState.inRaid = false
@@ -4486,6 +4874,7 @@ local function step(myRun: number)
 
 				local preEquip = findBestGearAction(data, activeTeam)
 				if preEquip and preEquip.kind == "equip" then
+					GameState.raidPrepUntil = os.clock() + 25
 					if GameState.inRaid then
 						GameBridge.Invoke("Raid", "leave")
 						GameState.inRaid = false
@@ -4506,6 +4895,7 @@ local function step(myRun: number)
 					end
 					return
 				end
+				GameState.raidPrepUntil = 0
 			end
 
 			GameState.status.state = needMedalRaid and "AwakenMat" or "RaidFarm"
@@ -4520,6 +4910,7 @@ local function step(myRun: number)
 				local okStart, resStart = GameBridge.Invoke("Raid", "start")
 				if okStart and type(resStart) == "table" and resStart.ok then
 					GameState.inRaid = true
+					GameState.raidStartedAt = os.clock()
 					GameState.currentRaidBoss = bossKey
 					GameState.currentRaidDiff = diffId
 					GameState.inStory = false
@@ -4718,6 +5109,14 @@ local function step(myRun: number)
 	end
 
 	-- Priority 9: InRaid -> Latest Story (if Raid Normal not viable) -> Infinite Mode (if Story also not viable)
+	if inBossRushNow or GameState.inBossRush then
+		GameState.status.state = "InBossRush"
+		GameState.status.stageSummary = ("BOSS RUSH (%d/10)"):format(math.max(1, GameState.currentRushBoss))
+		GameState.status.action = "Fighting Tailed Beast Rush..."
+		HUD.Refresh(data, paused)
+		return
+	end
+
 	if Config.Raid.enabled and raidViable and GameState.inRaid then
 		GameState.status.state = "InRaid"
 		GameState.status.action = "Farming " .. GameState.status.stageSummary
