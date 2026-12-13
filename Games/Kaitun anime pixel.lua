@@ -396,14 +396,19 @@ local DefaultConfig = {
 		raidRotationOrder = { "raid_gun", "rb_golem", "rb_twin" },
 		raidTeams = {
 			raid_gun = {
-				{ "tempest", "braid", "flamemask", "moonfang" }, -- MrGuider Gun Devil Abyss team
-				{ "tempest", "braid", "flamemask", "watergod" }, -- Fallback Gun Devil team when moonfang is not ready
+				{ "tempest", "braid", "flamemask", "moonfang" }, -- Best Team (MrGuider Abyss)
+				{ "tempest", "braid", "flamemask", "watergod" }, -- Secondary 1 (Watergod Gun Devil)
+				{ "brawler", "watergod", "curse", "braid" },     -- Secondary 2 (MrGuider Budget Team)
 			},
 			rb_golem = {
-				{ "lioness", "scientist", "ashknight", "firefoot" }, -- MrGuider Siege Golem Abyss team
+				{ "lioness", "scientist", "ashknight", "firefoot" }, -- Best Team (MrGuider Abyss)
+				{ "brawler", "watergod", "curse", "braid" },         -- Secondary 1 (MrGuider Budget Team)
 			},
 			rb_twin = {
-				{ "knight", "herox", "soulking", "goddess" }, -- MrGuider Twin Devils team
+				{ "knight", "herox", "soulking", "goddess" },   -- Best Team (MrGuider Standard Meta)
+				{ "moonfang", "herox", "soulking", "goddess" }, -- Secondary 1 (MrGuider Speed Swap)
+				{ "knight", "herox", "golden", "scientist" },   -- Secondary 2 (MrGuider No-Divine Abyss)
+				{ "brawler", "watergod", "curse", "braid" },    -- Secondary 3 (MrGuider Budget Team)
 			},
 		},
 		-- Auto-progress gear from Tier A -> Tier S across soloable Raid bosses & Story before Gun Devil endgame
