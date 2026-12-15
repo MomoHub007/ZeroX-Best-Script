@@ -5079,7 +5079,42 @@ local function step(myRun: number)
 		end
 	end
 
-	-- Priority 8: Auto-Crest (Roll until >= minRarity on each active team member)
+	-- Priority 8: Auto-Crest (Resolve pending Equip New / Keep Old first, then roll until >= minRarity on active team)
+	if Config.Crest.enabled and type(data.crestPending) == "table" and type(data.crestPending.c) == "string" then
+		local pend = data.crestPending
+		local pKey = tostring(pend.k or "")
+		local newDef = Crests.Defs and Crests.Defs[pend.c]
+		local newR = (type(newDef) == "table" and tonumber(newDef.r)) or 0
+		local curId = (type(data.crests) == "table" and pKey ~= "") and data.crests[pKey] or nil
+		local curDef = (type(curId) == "string" and Crests.Defs) and Crests.Defs[curId] or nil
+		local curR = (type(curDef) == "table" and tonumber(curDef.r)) or 0
+		local verb = (newR >= curR) and "replace" or "keep"
+
+		GameState.status.state = "AutoCrest"
+		GameState.status.action = (verb == "replace" and "Equip new crest: " or "Keep old crest vs ") .. tostring(pend.c)
+		HUD.Refresh(data, paused)
+		local okP, resP = GameBridge.Invoke("Crest", verb)
+		if okP and type(resP) == "table" and resP.ok then
+			data.crestPending = nil
+			if verb == "replace" and pKey ~= "" then
+				data.crests = data.crests or {}
+				data.crests[pKey] = pend.c
+			end
+			-- Dismiss CrestsUI comparison overlay if it is still open on screen
+			local rbHud = getRollBrawlHud()
+			if rbHud then
+				for _, ch in ipairs(rbHud:GetChildren()) do
+					if ch:IsA("GuiObject") and ch:FindFirstChild("EquipNew", true) then
+						pcall(function()
+							ch:Destroy()
+						end)
+					end
+				end
+			end
+			return
+		end
+	end
+
 	local crestTarget = findBestCrestTarget(data, activeTeam)
 	if crestTarget then
 		GameState.status.state = "AutoCrest"
@@ -5098,6 +5133,22 @@ local function step(myRun: number)
 			crestOk = true
 			GameState.stats.crestRolls += 1
 			local inner = res.res
+			-- If roll produced a pending choice (e.g. Legendary/Mythic/Secret crest), resolve immediately
+			if type(data.crestPending) == "table" or (type(inner) == "table" and (inner.pending or inner.ask)) then
+				local pObj = type(data.crestPending) == "table" and data.crestPending or (type(inner) == "table" and inner.pending or nil)
+				local newId = (type(pObj) == "table" and type(pObj.c) == "string") and pObj.c or (type(inner) == "table" and type(inner.id) == "string" and inner.id or nil)
+				local newDef = (newId and Crests.Defs) and Crests.Defs[newId] or nil
+				local newR = (type(newDef) == "table" and tonumber(newDef.r)) or 0
+				local curId = type(data.crests) == "table" and data.crests[crestTarget] or nil
+				local curDef = (type(curId) == "string" and Crests.Defs) and Crests.Defs[curId] or nil
+				local curR = (type(curDef) == "table" and tonumber(curDef.r)) or 0
+				local verb = (newR >= curR) and "replace" or "keep"
+				local okC, resC = GameBridge.Invoke("Crest", verb)
+				if okC and type(resC) == "table" and resC.ok then
+					data.crestPending = nil
+				end
+				break
+			end
 			if type(inner) == "table" and (inner.hit or inner.out) then
 				break
 			end
