@@ -103,7 +103,7 @@ local DefaultConfig = {
 	AutoDungeon = {
 		Enabled = true,
 		Mode = "Hybrid",            -- "Hybrid" (farm between dungeons) or "DungeonOnly"
-		IntervalMinutes = 10,        -- Delay 5 minutes after finishing a dungeon before running the next one
+		IntervalMinutes = 20,        -- Delay 5 minutes after finishing a dungeon before running the next one
 		Rotation = { "Double Dugeons", "Infinity Castle", "Valley Of The End" },
 		ExitAtFloor = 0,            -- 0 = fight until finished/defeated, >0 = exit at this floor
 		MaxRunSeconds = 240,        -- Safety time cap per dungeon run
@@ -1233,16 +1233,30 @@ local function startBackgroundServices(maid)
 		end)
 	end)
 
-	-- Apply built-in game performance & cutscene skip settings via Settings.Update
-	local function applyGameSetting(id, val)
-		pcall(function()
-			GameBridge.Invoke("Settings", "Update", { Id = id, Value = val })
-		end)
+	-- Apply built-in game settings sequentially (with throttle + skip already-set) so server never rate-limits them
+	local function applySettingsBatch(pairsList)
+		local cur = GameBridge.GetData("Settings")
+		for _, pair in ipairs(pairsList) do
+			local id, val = pair[1], pair[2]
+			if type(cur) ~= "table" or cur[id] ~= val then
+				local ok, res = GameBridge.Invoke("Settings", "Update", { Id = id, Value = val })
+				if not ok or res == false then
+					task.wait(0.35)
+					GameBridge.Invoke("Settings", "Update", { Id = id, Value = val })
+				end
+				task.wait(0.18)
+			end
+		end
 	end
 
-	-- Ultra Potato Mode (maximum FPS, stripped visuals/textures/shadows/VFX)
-	if Config.PotatoMode or Config.LowGraphics then
-		task.spawn(function()
+	task.spawn(function()
+		local queue = {}
+		if Config.SkipCutscenes then
+			table.insert(queue, { "DungeonNoCutscenes", true })
+			table.insert(queue, { "RarityCinematics", false })
+			table.insert(queue, { "FastOpening", true })
+		end
+		if Config.PotatoMode or Config.LowGraphics then
 			for _, pair in ipairs({
 				{ "PerformanceMode", true },
 				{ "DungeonPotato", true },
@@ -1258,9 +1272,14 @@ local function startBackgroundServices(maid)
 				{ "CameraShake", false },
 				{ "Vibrations", false },
 			}) do
-				applyGameSetting(pair[1], pair[2])
+				table.insert(queue, pair)
 			end
-		end)
+		end
+		applySettingsBatch(queue)
+	end)
+
+	-- Ultra Potato Mode (maximum FPS, stripped visuals/textures/shadows/VFX)
+	if Config.PotatoMode or Config.LowGraphics then
 
 		-- Strip Lighting & Terrain
 		pcall(function()
@@ -1363,13 +1382,6 @@ local function startBackgroundServices(maid)
 	-- Universal Cutscene / Cinematic Skipper
 	if Config.SkipCutscenes then
 		task.spawn(function()
-			for _, pair in ipairs({
-				{ "DungeonNoCutscenes", true },
-				{ "RarityCinematics", false },
-				{ "FastOpening", true },
-			}) do
-				applyGameSetting(pair[1], pair[2])
-			end
 			-- Fire all known cinematic finish/skip remotes
 			GameBridge.Fire("Intro", "Finished")
 			GameBridge.Fire("UpdateCinematic", "Finished")
