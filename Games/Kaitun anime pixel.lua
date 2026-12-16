@@ -64,6 +64,7 @@ local BannerUI = require(ClientFolder:WaitForChild("BannerUI"))
 local TutorialUI = require(ClientFolder:WaitForChild("TutorialUI"))
 local BossRush = safeRequireAny(SharedFolder, { "BossRush" }, 2)
 local ServerClock = safeRequireAny(SharedFolder, { "ServerClock" }, 2)
+local Ramen = safeRequireAny(SharedFolder, { "Ramen" }, 2)
 local BossRushUI = safeRequireAny(ClientFolder, { "BossRushUI" }, 2)
 local GameClock = safeRequireAny(ClientFolder, { "BattleClock", "Clock" }, 3)
 local GameFX = safeRequireAny(ClientFolder, { "PixelEffects", "FX" }, 2)
@@ -115,6 +116,12 @@ local DefaultConfig = {
 			{ code = "200KCCU", minLevel = 50 },
 			{ code = "310KCCU", minLevel = 55 },
 		},
+	},
+	Food = {
+		enabled = true,
+		checkInterval = 10,
+		-- Priority order: cook & eat Cosmic Parfait ("parfait") first; if unavailable, cook & eat Taiyaki ("taiyaki")
+		priority = { "parfait", "taiyaki" },
 	},
 	MetaTeam = {
 		enabled = true,
@@ -1063,6 +1070,10 @@ local GameState = {
 		retryAfter = {} :: { [string]: number },
 		lastCheckAt = 0,
 		lastCheckedLevel = 0,
+	},
+	food = {
+		lastCheckAt = 0,
+		retryAfter = 0,
 	},
 	stats = {
 		clears = 0,
@@ -4443,6 +4454,92 @@ local function tryRedeemNextCode(data: { [string]: any }): boolean
 	return false
 end
 
+local function tryAutoCookAndEat(data: { [string]: any }): boolean
+	if not Config.Food or not Config.Food.enabled or not Ramen then
+		return false
+	end
+	local now = os.clock()
+	if now < GameState.food.retryAfter then
+		return false
+	end
+	local interval = tonumber(Config.Food.checkInterval) or 10
+	if (now - GameState.food.lastCheckAt) < interval then
+		return false
+	end
+	GameState.food.lastCheckAt = now
+
+	local priorityList = type(Config.Food.priority) == "table" and Config.Food.priority or { "parfait", "taiyaki" }
+	if #priorityList == 0 then
+		return false
+	end
+
+	-- Determine current active meal buff and remaining duration
+	local activeId: string? = nil
+	local activeLeft = 0
+	if type(Ramen.Meal) == "function" then
+		local okM, mealObj, leftSec = pcall(Ramen.Meal, data)
+		if okM and type(mealObj) == "table" and type(mealObj.id) == "string" then
+			activeId = mealObj.id
+			activeLeft = tonumber(leftSec) or 0
+		end
+	end
+
+	local activeRank = math.huge
+	if activeId and activeLeft > 5 then
+		for idx, mId in ipairs(priorityList) do
+			if mId == activeId then
+				activeRank = idx
+				break
+			end
+		end
+	end
+
+	-- Walk priority order (1 = parfait, 2 = taiyaki):
+	-- If a higher-priority dish (e.g. parfait) can be cooked or eaten, cook & eat it;
+	-- never downgrade an active higher-priority buff (e.g. don't overwrite active parfait with taiyaki).
+	for idx, mealId in ipairs(priorityList) do
+		if type(mealId) == "string" and mealId ~= "" then
+			local haveCount = (type(Ramen.Food) == "function" and tonumber(Ramen.Food(data, mealId))) or 0
+			local canCookCount = (type(Ramen.MaxCook) == "function" and tonumber(Ramen.MaxCook(data, mealId))) or 0
+
+			-- 1. If we are already eating this dish with > 5s left and it's top priority, still cook any available parfait in bag if desired?
+			-- Only cook when we need to eat it (or have 0 in bag for top-priority parfait)
+			local needEat = (idx < activeRank) or (activeId == nil) or (activeLeft <= 5)
+			if needEat then
+				if haveCount >= 1 then
+					GameState.status.state = "AutoFood"
+					GameState.status.action = "Eating: " .. mealId
+					HUD.Refresh(data, paused)
+					local okE, resE = GameBridge.Invoke("Ramen", "eat", mealId)
+					if okE and type(resE) == "table" and resE.ok then
+						return true
+					end
+					GameState.food.retryAfter = now + 30
+					return false
+				elseif canCookCount >= 1 then
+					local cookAmt = (idx == 1) and canCookCount or math.min(canCookCount, 5)
+					GameState.status.state = "AutoFood"
+					GameState.status.action = ("Cooking %dx %s"):format(cookAmt, mealId)
+					HUD.Refresh(data, paused)
+					local okC, resC = GameBridge.Invoke("Ramen", "cook", mealId, cookAmt)
+					if okC and type(resC) == "table" and resC.ok then
+						-- Immediately eat on next tick without waiting checkInterval
+						GameState.food.lastCheckAt = 0
+						return true
+					end
+					GameState.food.retryAfter = now + 30
+					return false
+				end
+			else
+				-- Already have an active buff at this rank or better -> don't fall through to lower-priority dishes
+				return false
+			end
+		end
+	end
+
+	return false
+end
+
 local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolean
 	if not Config.PowerUp.enabled then
 		return false
@@ -4752,6 +4849,11 @@ local function step(myRun: number)
 
 	-- Priority 3.5: Auto Redeem Codes when account level meets requirements
 	if tryRedeemNextCode(data) then
+		return
+	end
+
+	-- Priority 3.6: Auto Cook & Eat Food (Cosmic Parfait first -> fallback Taiyaki)
+	if tryAutoCookAndEat(data) then
 		return
 	end
 
