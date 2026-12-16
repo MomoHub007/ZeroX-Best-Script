@@ -185,6 +185,8 @@ local DefaultConfig = {
 				"cherry",    -- Cherry Blossom Medic
 			},
 			support = {
+				-- S-Tier Secret Support
+				"contractqueen", -- Contract Queen (Secret R4 Support)
 				-- S-Tier Rarity 4 Mythic (Verified Shared.Defs + Shared.Passives)
 				"hawk",      -- White Hawk / Wing of Darkness (R4: +10% ATK Aura, +30% Haste & +25% Might on Sp, 30% Armor Break + Stun)
 				-- S-Tier Rarity 3 Legendary
@@ -241,6 +243,7 @@ local DefaultConfig = {
 			cleaver = true,
 			skydragon = true,
 			-- S-Tier Support
+			contractqueen = true,
 			hawk = true,
 			scientist = true,
 			watergod = true,
@@ -1720,7 +1723,9 @@ local function findWantedLiveBanner(data: { [string]: any }, roleCounts: { [stri
 		rollCount = 10
 	end
 	local targetPlus = tonumber(Config.Roll.targetPlus) or 5
-	local nowSec = (type(Defs.ServerNow) == "function" and Defs.ServerNow()) or os.time()
+	local nowSec = (ServerClock and type(ServerClock.Now) == "function" and ServerClock.Now())
+		or (type(Defs.ServerNow) == "function" and Defs.ServerNow())
+		or os.time()
 
 	-- Build quick lookup for pinned forceUnits & check if all 4 main units have reached +targetPlus (+5)
 	local forceSet: { [string]: boolean } = {}
@@ -1741,7 +1746,20 @@ local function findWantedLiveBanner(data: { [string]: any }, roleCounts: { [stri
 		local bestPlan: { [string]: any }? = nil
 		local bestPriority = math.huge
 
-		local function considerCandidate(unitId: string, bannerId: string?, labelPrefix: string)
+		local function computeRollCountForCost(unitCost: number): number
+			local c = math.max(1, unitCost)
+			if availGems < c then
+				return 0
+			end
+			if wantCount >= 50 and availGems >= c * 50 then
+				return 50
+			elseif wantCount >= 10 and availGems >= c * 10 then
+				return 10
+			end
+			return 1
+		end
+
+		local function considerCandidate(unitId: string, bannerId: string?, labelPrefix: string, unitCost: number?)
 			local isForce = forceSet[unitId] == true
 			-- Phase 1: While any of the 4 main forceUnits is < +5, ONLY roll those 4 main units (save gems for them!)
 			if Config.Roll.finishForceUnitsFirst and anyForceUnfinished then
@@ -1758,19 +1776,27 @@ local function findWantedLiveBanner(data: { [string]: any }, roleCounts: { [stri
 			if curPlus >= targetPlus then
 				return
 			end
+			local thisRollCount = computeRollCountForCost(unitCost or Config.Roll.singleRollCost)
+			if thisRollCount <= 0 then
+				return
+			end
 			local isNew = curPlus < 0
-			-- Priority 1: unowned forceUnit, 2: forceUnit < +5, 3: unowned wantedUnit, 4: wantedUnit < +5
+			local def = Defs.Chars and Defs.Chars[unitId]
+			local isRareBanner = bannerId ~= nil and (isUnitSecret(unitId, def) or isUnitDivine(unitId, def))
+			-- Priority 1: unowned forceUnit, 2: forceUnit < +5, 2.5: unowned Secret/Divine on live event banner, 3: unowned wantedUnit, 3.5: Secret/Divine < +5, 4: wantedUnit < +5
 			local prio = if isForce and isNew
 				then 1
 				elseif isForce then 2
+				elseif isRareBanner and isNew then 2.5
 				elseif isNew then 3
+				elseif isRareBanner then 3.5
 				else 4
 			if prio < bestPriority then
 				bestPriority = prio
 				local curLabel = isNew and "NEW" or ("+" .. tostring(curPlus))
 				bestPlan = {
 					bannerId = bannerId,
-					count = rollCount,
+					count = thisRollCount,
 					reason = ("%s %s (%s -> +%d)"):format(labelPrefix, tostring(unitId), curLabel, targetPlus),
 					featuredKey = unitId,
 				}
@@ -1781,23 +1807,32 @@ local function findWantedLiveBanner(data: { [string]: any }, roleCounts: { [stri
 		if Config.Roll.checkStandardFeatured and type(BannerUI.FeaturedNow) == "function" then
 			local okF, featNow = pcall(BannerUI.FeaturedNow)
 			if okF and type(featNow) == "string" then
-				considerCandidate(featNow, nil, "Roll featured")
+				considerCandidate(featNow, nil, "Roll featured", Config.Roll.singleRollCost)
 			end
 		end
 
-		-- Check all live event banners (Defs.Banners)
+		-- Check all live event banners (check each field explicitly to avoid Lua ipairs nil-hole truncation!)
+		local function checkBannerPool(pool: any, bannerId: string, bCost: number?)
+			if type(pool) == "string" and pool ~= "" then
+				considerCandidate(pool, bannerId, "Roll", bCost)
+			elseif type(pool) == "table" then
+				for _, unitId in ipairs(pool) do
+					if type(unitId) == "string" and unitId ~= "" then
+						considerCandidate(unitId, bannerId, "Roll", bCost)
+					end
+				end
+			end
+		end
+
 		if type(Defs.Banners) == "table" then
 			for _, banner in ipairs(Defs.Banners) do
 				local okLive, isLive = pcall(Defs.BannerLive, banner, nowSec)
 				if okLive and isLive then
-					local pools = { banner.featured, banner.legends }
-					for _, pool in ipairs(pools) do
-						if type(pool) == "table" then
-							for _, unitId in ipairs(pool) do
-								considerCandidate(unitId, banner.id, "Roll")
-							end
-						end
-					end
+					local bCost = tonumber(banner.rollCost) or Config.Roll.singleRollCost
+					checkBannerPool(banner.featured, banner.id, bCost)
+					checkBannerPool(banner.legends, banner.id, bCost)
+					checkBannerPool(banner.secret, banner.id, bCost)
+					checkBannerPool(banner.divine, banner.id, bCost)
 				end
 			end
 		end
