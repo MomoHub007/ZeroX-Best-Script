@@ -23,6 +23,7 @@ local TeleportService = game:GetService("TeleportService")
 local GuiService = game:GetService("GuiService")
 local CoreGui = game:GetService("CoreGui")
 local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = (function()
 	local ok, svc = pcall(function() return game:GetService("VirtualInputManager") end)
 	return ok and svc or nil
@@ -51,6 +52,7 @@ local DefaultConfig = {
 
 	-- Performance & Safety
 	Disable3DRender = false,
+	FpsCap = 20,                -- Lock FPS (0 or false to disable); re-applied periodically to prevent bounce-back
 	PotatoMode = true,          -- Ultra-low graphics FPS boost (SmoothPlastic, no textures/shadows/VFX/particles)
 	SkipCutscenes = true,       -- Skip all cinematics, intros, pack-open animations, and camera hijacks
 	LowGraphics = true,
@@ -1221,6 +1223,47 @@ local function startBackgroundServices(maid)
 				end)
 			end
 		end))
+	end
+
+	-- FPS Cap Lock (anti-bounceback: re-applies on focus change + every 3s, restores on stop)
+	if type(Config.FpsCap) == "number" and Config.FpsCap > 0 then
+		local targetFps = math.floor(Config.FpsCap)
+		local hasSetFpsCap = type(setfpscap) == "function"
+
+		local function applyFpsCap()
+			if hasSetFpsCap then
+				pcall(setfpscap, targetFps)
+			end
+		end
+
+		applyFpsCap()
+
+		if hasSetFpsCap then
+			maid:Give(UserInputService.WindowFocused:Connect(applyFpsCap))
+			maid:Give(UserInputService.WindowFocusReleased:Connect(applyFpsCap))
+			maid:Give(task.spawn(function()
+				while Session.Running do
+					applyFpsCap()
+					task.wait(3)
+				end
+			end))
+			maid:Give(function()
+				pcall(setfpscap, 0)
+			end)
+		else
+			-- Fallback frame pacer for executors without setfpscap
+			local frameTime = 1 / targetFps
+			local lastFrame = os.clock()
+			maid:Give(RunService.RenderStepped:Connect(function()
+				local now = os.clock()
+				local remaining = frameTime - (now - lastFrame)
+				if remaining > 0.002 then
+					local target = now + remaining
+					while os.clock() < target do end
+				end
+				lastFrame = os.clock()
+			end))
+		end
 	end
 
 	-- Performance / 3D Render toggle
@@ -3149,8 +3192,6 @@ end
 -- ============================================================================
 -- [9] ANIME NEON KAI TAN DASHBOARD UI (Matches Reference Layout)
 -- ============================================================================
-local UserInputService = game:GetService("UserInputService")
-
 local StatusHud = {
 	_gui = nil,
 	_refs = {},
