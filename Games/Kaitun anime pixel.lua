@@ -258,6 +258,9 @@ local DefaultConfig = {
 		autoDupes = true,
 		autoScrolls = true,
 		autoEvolve = true,
+		-- Auto-use Secret / Divine fighter items sitting in inventory bag (0 = unlock 1 copy only, keep all dupes tradable; 1..5 = also fuse to +N)
+		autoUseSecretDivine = true,
+		secretMaxPlus = 0,
 	},
 	AwakenFarm = {
 		enabled = true,
@@ -1029,6 +1032,7 @@ local GameState = {
 		gear = {} :: { [string]: number },
 		crest = {} :: { [string]: number },
 		pet = {} :: { [string]: number },
+		secretUse = {} :: { [string]: number },
 		rollUntil = 0,
 		raidUntil = 0,
 		rushUntil = 0,
@@ -4442,6 +4446,35 @@ end
 local function tryPowerUpTeam(data: { [string]: any }, team: { string }): boolean
 	if not Config.PowerUp.enabled then
 		return false
+	end
+
+	-- 0. Auto-use Secret / Divine fighter items in inventory bag (default secretMaxPlus=0 -> unlock 1 copy only, keep all dupes in bag)
+	if Config.PowerUp.autoUseSecretDivine ~= false and type(Defs.CharKeys) == "table" and type(Pets.SecretStack) == "function" and type(Pets.Eggs) == "function" then
+		local now = os.clock()
+		local maxPlus = math.clamp(tonumber(Config.PowerUp.secretMaxPlus) or 0, 0, tonumber(Defs.MaxStars) or 5)
+		for _, charKey in ipairs(Defs.CharKeys) do
+			local def = Defs.Chars and Defs.Chars[charKey]
+			if def and (isUnitSecret(charKey, def) or isUnitDivine(charKey, def)) and now >= (GameState.cooldowns.secretUse[charKey] or 0) then
+				local okS, stack = pcall(Pets.SecretStack, charKey)
+				if okS and type(stack) == "table" and type(stack.key) == "string" then
+					local okC, bagCount = pcall(Pets.Eggs, data, stack.key)
+					local count = (okC and tonumber(bagCount)) or 0
+					local curPlus = getUnitPlus(data, charKey)
+					if count >= 1 and curPlus < maxPlus then
+						GameState.status.state = "PowerUp"
+						GameState.status.action = ("Use Secret/Divine bag: %s (%s)"):format(
+							charKey,
+							curPlus < 0 and "UNLOCK" or ("+" .. tostring(curPlus))
+						)
+						local okUse, resUse = GameBridge.Invoke("Level", "secret", charKey)
+						if okUse and type(resUse) == "table" and resUse.ok then
+							return true
+						end
+						GameState.cooldowns.secretUse[charKey] = now + 15
+					end
+				end
+			end
+		end
 	end
 
 	-- Build unified target list: owned Raid team heroes first (to awaken & unlock Raids immediately), then active team
