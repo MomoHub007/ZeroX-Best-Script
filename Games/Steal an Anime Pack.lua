@@ -1477,6 +1477,12 @@ local function startBackgroundServices(maid)
 			local function hideFadeGui(gui)
 				if gui:IsA("ScreenGui") and (gui.Name == "DungeonFade" or gui.Name:find("Cinematic")) then
 					gui.Enabled = false
+				elseif gui:IsA("ScreenGui") and gui:FindFirstChild("ClickAnywhereMSG") then
+					-- Auto-close Discover ("Click Anywhere To Continue") popup cleanly
+					pcall(function()
+						gui.Enabled = false
+						gui:Destroy()
+					end)
 				end
 			end
 			for _, g in ipairs(pg:GetChildren()) do
@@ -1484,6 +1490,19 @@ local function startBackgroundServices(maid)
 			end
 			maid:Give(pg.ChildAdded:Connect(hideFadeGui))
 		end
+
+		-- Also disable Discover module directly so its own Destroying cleanup unsubscribes & resets FOV
+		task.spawn(function()
+			local uiFolder = ReplicatedStorage:FindFirstChild("UI")
+			local uiMods = uiFolder and uiFolder:FindFirstChild("Modules")
+			local discoverMod = safeRequire(uiMods and uiMods:FindFirstChild("Discover"))
+			if type(discoverMod) == "table" and typeof(discoverMod.UI) == "Instance" then
+				pcall(function()
+					discoverMod.UI.Enabled = false
+					discoverMod.UI:Destroy()
+				end)
+			end
+		end)
 	end
 
 	-- Event-driven Treadmill Boost Auto-Responder (100% combo whenever training)
@@ -2351,7 +2370,7 @@ local function runUpgradesAndRebirth(snap)
 		end
 	end
 
-	-- Luck Machine Upgrade
+	-- Luck Machine Upgrade (Max)
 	local luckCfg = GameBridge.Configs.LuckMachineConfig
 	local canBuyLuck = true
 	if luckCfg and type(luckCfg.GetPrice) == "function" then
@@ -2362,7 +2381,7 @@ local function runUpgradesAndRebirth(snap)
 		end
 	end
 	if canBuyLuck then
-		local ok, res = GameBridge.Invoke("LuckMachine", "Upgrade", "One")
+		local ok, res = GameBridge.Invoke("LuckMachine", "Upgrade", "Max")
 		if ok and type(res) == "table" and res.Success then
 			Session.Counts.Upgrades += 1
 			didWork = true
