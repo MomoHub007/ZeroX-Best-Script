@@ -105,6 +105,7 @@ local DefaultConfig = {
 	AutoDungeon = {
 		Enabled = true,
 		Mode = "Hybrid",            -- "Hybrid" (farm between dungeons) or "DungeonOnly"
+		MinSpeed = 50e9,            -- Minimum Speed required before entering Dungeon (50B)
 		IntervalMinutes = 20,        -- Delay 5 minutes after finishing a dungeon before running the next one
 		Rotation = { "Double Dugeons", "Infinity Castle", "Valley Of The End" },
 		ExitAtFloor = 0,            -- 0 = fight until finished/defeated, >0 = exit at this floor
@@ -1962,34 +1963,59 @@ local function runInventoryManager(snap)
 	if not (Config.AutoLockRare or Config.AutoSellTrash) then
 		return false
 	end
-	if snap.BackpackCount < Config.SellWhenCapCount and not canRunCooldown("Inventory", Config.Cooldowns.Inventory) then
+	local highCap = snap.BackpackCount >= Config.SellWhenCapCount
+	if highCap then
+		if not canRunCooldown("InventoryFast", 3) then
+			return false
+		end
+	elseif not canRunCooldown("Inventory", Config.Cooldowns.Inventory) then
 		return false
 	end
 
-	Session.CurrentState = "ManageInventory"
 	local packsCfg = GameBridge.Configs.PacksConfig
+	local sellCfg = GameBridge.Configs.SellConfig
 	local maxEquipped = (packsCfg and tonumber(packsCfg.MaxEquippedOnPlot)) or 8
+	local maxBatch = (sellCfg and tonumber(sellCfg.MaxItems)) or 1000
 	local minLockRank = getRarityRank(Config.LockMinRarity)
 	local toLock, toSell = classifyBackpackForSale(snap.Backpack, minLockRank, maxEquipped)
 
+	local didWork = false
+
 	if Config.AutoLockRare and #toLock > 0 then
+		Session.CurrentState = "ManageInventory"
 		Session.Detail = string.format("Locking %d rare units", #toLock)
-		for _, id in ipairs(toLock) do
-			GameBridge.Invoke("Economy", "SetLocked", { Id = id, Locked = true })
-			task.wait(0.05)
+		for i = 1, #toLock, maxBatch do
+			if i > 1 then
+				task.wait(0.25)
+			end
+			local batchEnd = math.min(i + maxBatch - 1, #toLock)
+			local batch = table.move(toLock, i, batchEnd, 1, {})
+			local ok = GameBridge.Invoke("Economy", "SetLocked", { Ids = batch, On = true })
+			if ok then
+				didWork = true
+			end
 		end
 	end
 
 	if Config.AutoSellTrash and #toSell > 0 then
+		Session.CurrentState = "ManageInventory"
 		Session.Detail = string.format("Selling %d trash units", #toSell)
-		local ok, res = GameBridge.Invoke("Economy", "SellItems", toSell)
-		if ok and type(res) == "table" and res.Success then
-			Session.Counts.ItemsSold += #toSell
-			return true
+		for i = 1, #toSell, maxBatch do
+			if i > 1 then
+				task.wait(0.25)
+			end
+			local batchEnd = math.min(i + maxBatch - 1, #toSell)
+			local batch = table.move(toSell, i, batchEnd, 1, {})
+			local ok, res = GameBridge.Invoke("Economy", "SellItems", batch)
+			if ok and type(res) == "table" and res.Success then
+				local soldCount = type(res.SoldIds) == "table" and #res.SoldIds or #batch
+				Session.Counts.ItemsSold += soldCount
+				didWork = true
+			end
 		end
 	end
 
-	return false
+	return didWork
 end
 
 -- 8.3 Packs on Plot (Equip Tool -> PlaceOwned, OpenOwned, Auto Equip Best Units & Gear)
@@ -2876,10 +2902,17 @@ local function isInDungeonArena()
 	return LocalPlayer:GetAttribute(attr) ~= nil
 end
 
-local function shouldRunDungeon()
+local function shouldRunDungeon(snap)
 	local cfg = Config.AutoDungeon
 	if not (cfg and cfg.Enabled) then
 		return false
+	end
+	local minSpeed = tonumber(cfg.MinSpeed) or 0
+	if minSpeed > 0 then
+		local curSpeed = (type(snap) == "table" and tonumber(snap.Speed)) or tonumber(GameBridge.GetData("Speed")) or 0
+		if curSpeed < minSpeed then
+			return false
+		end
 	end
 	if GameBridge.IsCarryingPack() or GameBridge.IsCarryingGift() then
 		return false
@@ -2908,7 +2941,7 @@ local function shouldRunDungeon()
 end
 
 local function runDungeon(snap, isActiveFn)
-	if not shouldRunDungeon() then
+	if not shouldRunDungeon(snap) then
 		return false
 	end
 
@@ -3775,8 +3808,11 @@ function StatusHud.Refresh(snap)
 	local rot = getDungeonRotation()
 	local nextName = rot[((Session.Dungeon.RotationIndex - 1) % #rot) + 1] or "Double Dugeons"
 	R.DungeonNext.Text = "Next : " .. nextName
+	local minDungeonSpeed = tonumber(Config.AutoDungeon.MinSpeed) or 0
 	if game.PlaceId ~= 133151378618377 then
 		R.DungeonTimer.Text = "IN DUNGEON"
+	elseif minDungeonSpeed > 0 and snap.Speed < minDungeonSpeed then
+		R.DungeonTimer.Text = "Need : " .. formatNum(minDungeonSpeed) .. " Spd"
 	elseif Session.Dungeon.LastRunAt == 0 then
 		local left = math.max(0, 15 - (os.clock() - Session.StartedAt))
 		R.DungeonTimer.Text = "Starts : " .. formatDuration(left):sub(4)
