@@ -26,7 +26,7 @@ if not url then
     return
 end
 
-local environment = if type(getgenv) == "function" then getgenv() else _G
+local environment = (type(getgenv) == "function" and getgenv()) or _G
 local guardKey = "__ZEROX_MULTI_GAME_LOADER"
 
 if environment[guardKey] then
@@ -61,8 +61,8 @@ end
 
 -- ExecuteScript: เรียกสคริปต์และแสดง Error หากทำงานไม่สำเร็จ
 local executed, runtimeError = pcall(scriptFunction)
+environment[guardKey] = nil
 
 if not executed then
-    environment[guardKey] = nil
     warn("[ZERO X] สคริปต์เกิด Runtime Error:", runtimeError)
 end
