@@ -116,6 +116,25 @@ local DefaultConfig = {
 		AutoTrainInDungeon = true,  -- Auto spawn & run Dungeon Treadmill + Auto Boost inside dungeon
 	},
 
+	-- Auto Roll Grade & Trait for top 4 highest raw-power dungeon units (excludes Grade & Trait bonuses)
+	AutoRoll = {
+		Enabled = true,
+		RollGrade = true,
+		RollTrait = true,
+		TopCount = 4,
+		MinGrade = "Z",             -- Stop rolling Grade at Z or higher (Z, Z+, God, Infinity, Omega, Dragon, Emperor, Demon, Sigma)
+		TargetTraits = {
+			Magnet = true,
+			Venom = true,
+			Demon = true,
+			Cursed = true,
+			Evolved = true,
+			Void = true,
+			Blessed = true,
+		},
+		MaxRollsPerPass = 20,       -- Cap rolls per loop pass so other modules stay responsive
+	},
+
 	-- Inventory & Protection
 	AutoLockRare = true,
 	LockMinRarity = "Mythical",
@@ -131,6 +150,7 @@ local DefaultConfig = {
 		EquipBest = 8,
 		Inventory = 12,
 		TreadmillUpgrade = 8,
+		AutoRoll = 5,
 	},
 
 	-- Optional Discord Webhook
@@ -304,6 +324,7 @@ function GameBridge.Init()
 	GameBridge.ServerData = safeRequire(dr and dr:FindFirstChild("ServerData"))
 	GameBridge.SafeZoneUtil = safeRequire(utilities and utilities:FindFirstChild("SafeZoneUtil"))
 	GameBridge.PlacementUtil = safeRequire(utilities and utilities:FindFirstChild("PlacementUtil"))
+	GameBridge.TowerUtil = safeRequire(utilities and utilities:FindFirstChild("TowerUtil"))
 
 	local dataFolder = shared:FindFirstChild("Data")
 	if dataFolder then
@@ -328,6 +349,8 @@ function GameBridge.Init()
 			"TutorialConfig",
 			"TowerConfig",
 			"MutationConfig",
+			"GradeConfig",
+			"TraitConfig",
 		}) do
 			GameBridge.Configs[name] = safeRequire(configs:FindFirstChild(name))
 		end
@@ -2814,6 +2837,194 @@ local function runChristmasGiftFarm(isActiveFn)
 	return false
 end
 
+-- 8.74 Auto Roll Grade & Trait for Top 4 Raw-Power Dungeon Units (excludes Grade & Trait multipliers)
+local DEFAULT_GRADE_ORDER = {
+	"D", "C", "B", "A", "A+", "S", "S+", "Z", "Z+",
+	"God", "Infinity", "Omega", "Dragon", "Emperor", "Demon", "Sigma",
+}
+
+local function getGradeRank(gradeName)
+	if type(gradeName) ~= "string" or gradeName == "" then
+		return 0
+	end
+	local gradeCfg = GameBridge.Configs.GradeConfig
+	local order = (type(gradeCfg) == "table" and type(gradeCfg.Order) == "table") and gradeCfg.Order or DEFAULT_GRADE_ORDER
+	for i, name in ipairs(order) do
+		if name == gradeName then
+			return i
+		end
+	end
+	return 0
+end
+
+local function hasTargetGrade(gradeName, minGradeName)
+	local minRank = getGradeRank(minGradeName)
+	if minRank <= 0 then
+		return true
+	end
+	return getGradeRank(gradeName) >= minRank
+end
+
+local function hasTargetTrait(traitName, targetMap)
+	if type(traitName) ~= "string" or type(targetMap) ~= "table" then
+		return false
+	end
+	return targetMap[traitName] == true
+end
+
+local function getUnitRawDungeonPower(item)
+	local towerUtil = GameBridge.TowerUtil
+	if type(towerUtil) == "table" then
+		if type(towerUtil.NeverPlayable) == "table" and towerUtil.NeverPlayable[item.CharacterName] then
+			return nil
+		end
+		if type(towerUtil.IsPlayable) == "function" then
+			local okPlay, playable = pcall(towerUtil.IsPlayable, item.CharacterName)
+			if okPlay and not playable then
+				return nil
+			end
+		end
+		if type(towerUtil.GetStats) == "function" then
+			local rawItem = table.clone(item)
+			rawItem.Trait = nil
+			rawItem.Grade = nil
+			local okStats, stats = pcall(towerUtil.GetStats, rawItem)
+			if okStats and type(stats) == "table" then
+				local dmg = tonumber(stats.Damage) or 0
+				local hp = tonumber(stats.Health) or 0
+				return dmg + hp
+			end
+		end
+	end
+	local rank = getRarityRank(item.Rarity)
+	local weight = tonumber(item.Weight) or 0
+	local mutBonus = (type(item.Mutation) == "string" and item.Mutation ~= "") and 50000 or 0
+	return rank * 100000 + weight + mutBonus
+end
+
+local function getTopRawPowerUnits(snap, count)
+	local limit = math.max(1, tonumber(count) or 4)
+	local candidates = {}
+	local seen = {}
+
+	local function addFrom(list)
+		for _, item in ipairs(list) do
+			if type(item) == "table" and type(item.Id) == "string" and item.Kind == "Character" and not seen[item.Id] then
+				seen[item.Id] = true
+				local rawPower = getUnitRawDungeonPower(item)
+				if rawPower and rawPower > 0 then
+					table.insert(candidates, {
+						Id = item.Id,
+						Name = tostring(item.CharacterName or item.PackName or "Unit"),
+						Grade = item.Grade,
+						Trait = item.Trait,
+						RawPower = rawPower,
+					})
+				end
+			end
+		end
+	end
+
+	addFrom(snap.Placed)
+	addFrom(snap.Backpack)
+
+	table.sort(candidates, function(a, b)
+		if a.RawPower ~= b.RawPower then
+			return a.RawPower > b.RawPower
+		end
+		return a.Id < b.Id
+	end)
+
+	local top = {}
+	for i = 1, math.min(limit, #candidates) do
+		table.insert(top, candidates[i])
+	end
+	return top
+end
+
+local function runAutoRoll(snap, isActiveFn)
+	local cfg = Config.AutoRoll
+	if not (cfg and cfg.Enabled) then
+		return false
+	end
+	if game.PlaceId ~= 133151378618377 then
+		return false
+	end
+	if not (cfg.RollGrade or cfg.RollTrait) then
+		return false
+	end
+	if not canRunCooldown("AutoRoll", Config.Cooldowns.AutoRoll or 5) then
+		return false
+	end
+
+	local topUnits = getTopRawPowerUnits(snap, cfg.TopCount or 4)
+	if #topUnits == 0 then
+		return false
+	end
+
+	local gradeCfg = GameBridge.Configs.GradeConfig
+	local traitCfg = GameBridge.Configs.TraitConfig
+
+	local gradeDataKey = (type(gradeCfg) == "table" and type(gradeCfg.DataName) == "string") and gradeCfg.DataName or "Gems"
+	local gradeCost = (type(gradeCfg) == "table" and tonumber(gradeCfg.RollCost)) or 100
+	local gradeDelay = math.max(0.18, (type(gradeCfg) == "table" and tonumber(gradeCfg.RateLimit)) or 0.15)
+
+	local traitDataKey = (type(traitCfg) == "table" and type(traitCfg.DataName) == "string") and traitCfg.DataName or "TraitRerolls"
+	local traitCost = (type(traitCfg) == "table" and tonumber(traitCfg.RollCost)) or 5
+	local traitDelay = math.max(0.18, (type(traitCfg) == "table" and tonumber(traitCfg.RateLimit)) or 0.15)
+
+	local gems = math.floor(tonumber(GameBridge.GetData(gradeDataKey)) or 0)
+	local rerolls = math.floor(tonumber(GameBridge.GetData(traitDataKey)) or 0)
+	local maxRolls = math.max(1, tonumber(cfg.MaxRollsPerPass) or 20)
+	local targetTraits = type(cfg.TargetTraits) == "table" and cfg.TargetTraits or {}
+
+	local rollsDone = 0
+	local didWork = false
+
+	-- Roll sequentially across the top 4 raw-power units (1 -> 2 -> 3 -> 4)
+	for idx, u in ipairs(topUnits) do
+		if not isActiveFn() or rollsDone >= maxRolls then
+			break
+		end
+
+		if cfg.RollGrade then
+			while isActiveFn() and rollsDone < maxRolls and gems >= gradeCost and not hasTargetGrade(u.Grade, cfg.MinGrade) do
+				Session.CurrentState = "AutoRoll"
+				Session.Detail = string.format("Grade [%d/%d] %s (%s)", idx, #topUnits, u.Name, tostring(u.Grade or "None"))
+				local ok, res = GameBridge.Invoke("Grades", "Roll", u.Id)
+				rollsDone += 1
+				if ok and type(res) == "table" and res.Success then
+					u.Grade = res.Grade
+					gems = math.max(0, gems - gradeCost)
+					didWork = true
+				else
+					break
+				end
+				task.wait(gradeDelay)
+			end
+		end
+
+		if cfg.RollTrait then
+			while isActiveFn() and rollsDone < maxRolls and rerolls >= traitCost and not hasTargetTrait(u.Trait, targetTraits) do
+				Session.CurrentState = "AutoRoll"
+				Session.Detail = string.format("Trait [%d/%d] %s (%s)", idx, #topUnits, u.Name, tostring(u.Trait or "None"))
+				local ok, res = GameBridge.Invoke("Traits", "Roll", u.Id)
+				rollsDone += 1
+				if ok and type(res) == "table" and res.Success then
+					u.Trait = res.Trait
+					rerolls = math.max(0, rerolls - traitCost)
+					didWork = true
+				else
+					break
+				end
+				task.wait(traitDelay)
+			end
+		end
+	end
+
+	return didWork
+end
+
 -- 8.75 Auto Dungeon / Towers (Hybrid every 5 min or DungeonOnly, Auto Best Team, Auto Battle + Dungeon Potions)
 local function pickBestTowerTeam(snap)
 	local towerCfg = GameBridge.Configs.TowerConfig
@@ -4108,6 +4319,9 @@ local function start()
 
 				-- 4. Upgrades & Rebirth
 				runUpgradesAndRebirth(snap)
+
+				-- 4.2 Auto Roll Grade & Trait for top 4 raw-power dungeon units
+				runAutoRoll(snap, isActive)
 
 				-- 4.5 Auto Open Owned Christmas Gifts
 				runChristmasOpenGifts()
