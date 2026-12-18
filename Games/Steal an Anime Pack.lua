@@ -136,9 +136,10 @@ local DefaultConfig = {
 		MaxRollsPerPass = 20,       -- Cap rolls per loop pass so other modules stay responsive
 	},
 
-	-- Auto Buy Gamepasses with Essence (all Dungeon passes first, then remaining passes, cheapest -> most expensive)
+	-- Auto Buy Gamepasses & 5th Dungeon Slot with Essence (4 Dungeon passes -> 5th Unit Slot -> remaining passes)
 	AutoEssencePasses = {
 		Enabled = true,
+		UnlockFifthUnit = true, -- Unlock 5th dungeon team slot (15 Essence) after Dungeon passes (or immediately if pass cooldown active)
 	},
 
 	-- Auto Buy Divinity+ Rotation / Admin Restock units with Golden Seal when in stock
@@ -3303,6 +3304,34 @@ local function isPassOwned(key, info, inv)
 	return false
 end
 
+local function getEffectiveTeamSize()
+	local towerCfg = GameBridge.Configs.TowerConfig
+	local baseSize = (type(towerCfg) == "table" and tonumber(towerCfg.TeamSize)) or 4
+	local maxSize = (type(towerCfg) == "table" and tonumber(towerCfg.MaxTeamSize)) or 5
+	local dataKey = (type(towerCfg) == "table" and type(towerCfg.DataName) == "string") and towerCfg.DataName or "Tower"
+	local sharedKey = (type(towerCfg) == "table" and type(towerCfg.SharedDataName) == "string") and towerCfg.SharedDataName or "Tower"
+	local d1 = GameBridge.GetData(dataKey)
+	local d2 = (sharedKey ~= dataKey) and GameBridge.GetData(sharedKey) or nil
+
+	local towerUtil = GameBridge.TowerUtil
+	if type(towerUtil) == "table" and type(towerUtil.GetTeamSize) == "function" then
+		local ok, sz = pcall(towerUtil.GetTeamSize, d1, d2)
+		if ok and type(sz) == "number" and sz >= baseSize then
+			return sz
+		end
+	end
+	if (type(d1) == "table" and d1.ExtraUnit == true) or (type(d2) == "table" and d2.ExtraUnit == true) then
+		return maxSize
+	end
+	return baseSize
+end
+
+local function isExtraUnitUnlocked()
+	local towerCfg = GameBridge.Configs.TowerConfig
+	local maxSize = (type(towerCfg) == "table" and tonumber(towerCfg.MaxTeamSize)) or 5
+	return getEffectiveTeamSize() >= maxSize
+end
+
 local function runAutoBuyEssencePasses(isActiveFn)
 	local cfg = Config.AutoEssencePasses
 	if not (cfg and cfg.Enabled) then
@@ -3319,12 +3348,51 @@ local function runAutoBuyEssencePasses(isActiveFn)
 
 	local dsc = GameBridge.Configs.DungeonShopConfig
 	local rsc = GameBridge.Configs.RobuxShopConfig
+	local towerCfg = GameBridge.Configs.TowerConfig
+
+	local onPassCooldown = false
 	if type(dsc) == "table" and type(dsc.GetEssenceBuys) == "function" then
 		local okB, _, waitSec = pcall(dsc.GetEssenceBuys, GameBridge.GetData("Monetization"), workspace:GetServerTimeNow())
 		if okB and type(waitSec) == "number" and waitSec > 0 then
-			return false
+			onPassCooldown = true
 		end
 	end
+
+	local wantFifthUnit = (cfg.UnlockFifthUnit ~= false) and not isExtraUnitUnlocked()
+	local extraProdId = (type(towerCfg) == "table" and tonumber(towerCfg.ExtraUnitProductId)) or 3735171300
+	local extraCost = (type(towerCfg) == "table" and tonumber(towerCfg.ExtraUnitEssence)) or 15
+
+	local function tryUnlockFifthUnit()
+		if not (wantFifthUnit and isActiveFn() and essence >= extraCost and extraProdId > 0) then
+			return false, false
+		end
+		Session.CurrentState = "BuyEssencePass"
+		Session.Detail = string.format("Unlocking +1 Dungeon Unit Slot (%d Essence)", extraCost)
+		local ok, res = GameBridge.Invoke("Monetization", "BuyWithEssence", {
+			ProductId = extraProdId,
+			Expected = extraCost,
+		})
+		if ok and type(res) == "table" and res.Success then
+			Session.Counts.ShopBuys += 1
+			task.wait(0.3)
+			essence = math.floor(tonumber(LocalPlayer:GetAttribute("EssenceCount")) or math.max(0, essence - extraCost))
+			wantFifthUnit = false
+			return true, false
+		end
+		local reason = type(res) == "table" and tostring(res.Reason or "") or ""
+		local hitLim = (reason == "DailyLimit" or reason == "Limited" or reason == "SoldOut")
+		return false, hitLim
+	end
+
+	-- If on gamepass Essence cooldown, skip directly to unlocking the 5th unit slot if Essence is enough
+	if onPassCooldown then
+		if wantFifthUnit and essence >= extraCost then
+			local bought = tryUnlockFifthUnit()
+			return bought
+		end
+		return false
+	end
+
 	local robuxPerEssence = (type(dsc) == "table" and type(dsc.Essence) == "table" and tonumber(dsc.Essence.Robux)) or 40
 	local passKeys = (type(dsc) == "table" and type(dsc.Passes) == "table" and #dsc.Passes > 0) and dsc.Passes or {
 		"DungeonDamage2", "DungeonFast", "DungeonGems2", "DungeonLuck2",
@@ -3371,7 +3439,15 @@ local function runAutoBuyEssencePasses(isActiveFn)
 	table.sort(dungeonMissing, sortCheapest)
 	table.sort(otherMissing, sortCheapest)
 
-	-- Strict group priority: finish ALL Dungeon passes before buying any non-Dungeon pass
+	-- Priority: (1) All 4 Dungeon passes -> (2) Unlock 5th Unit Slot (15 Essence) -> (3) Remaining passes
+	if #dungeonMissing == 0 and wantFifthUnit then
+		local boughtFifth, hitLimFifth = tryUnlockFifthUnit()
+		if boughtFifth and not hitLimFifth and essence > 0 then
+			Session.LastRun.EssencePasses = 0
+		end
+		return boughtFifth
+	end
+
 	local targetList = (#dungeonMissing > 0) and dungeonMissing or otherMissing
 	if #targetList == 0 then
 		return false
@@ -3401,14 +3477,14 @@ local function runAutoBuyEssencePasses(isActiveFn)
 			essence = math.floor(tonumber(LocalPlayer:GetAttribute("EssenceCount")) or math.max(0, essence - pass.Cost))
 		else
 			local reason = type(res) == "table" and tostring(res.Reason or "") or ""
-			if reason == "Limited" or reason == "SoldOut" then
+			if reason == "DailyLimit" or reason == "Limited" or reason == "SoldOut" then
 				hitLimit = true
 			end
 			break
 		end
 	end
 
-	-- If we finished buying in Group 1 and still have leftover Essence, allow immediate re-check for Group 2
+	-- If we finished buying in Group 1 and still have leftover Essence, allow immediate re-check for next stage
 	if didWork and not hitLimit and essence > 0 then
 		Session.LastRun.EssencePasses = 0
 	end
@@ -3632,8 +3708,7 @@ local function getUnitCombatPower(item)
 end
 
 local function pickBestTowerTeam(snap)
-	local towerCfg = GameBridge.Configs.TowerConfig
-	local teamSize = (towerCfg and tonumber(towerCfg.TeamSize)) or 4
+	local teamSize = getEffectiveTeamSize()
 	local candidates = {}
 	local seen = {}
 
