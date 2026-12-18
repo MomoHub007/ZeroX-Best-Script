@@ -1308,19 +1308,6 @@ local function startBackgroundServices(maid)
 			maid:Give(function()
 				pcall(setfpscap, 0)
 			end)
-		else
-			-- Fallback frame pacer for executors without setfpscap
-			local frameTime = 1 / targetFps
-			local lastFrame = os.clock()
-			maid:Give(RunService.RenderStepped:Connect(function()
-				local now = os.clock()
-				local remaining = frameTime - (now - lastFrame)
-				if remaining > 0.002 then
-					local target = now + remaining
-					while os.clock() < target do end
-				end
-				lastFrame = os.clock()
-			end))
 		end
 	end
 
@@ -1436,16 +1423,27 @@ local function startBackgroundServices(maid)
 			end
 		end
 
+		local function safeQueryDescendants(root, selector)
+			if type(root.QueryDescendants) == "function" then
+				local okQ, resQ = pcall(root.QueryDescendants, root, selector)
+				if okQ and type(resQ) == "table" then
+					return resQ
+				end
+			end
+			local okD, resD = pcall(root.GetDescendants, root)
+			return (okD and type(resD) == "table") and resD or {}
+		end
+
 		-- Hide heavy decoration/VFX containers immediately
 		for _, folderName in ipairs({ "Decorations", "ClientEffects", "BaseStyleDecor", "BaseStyleVfx", "UltFx", "ChristmasGiftFx" }) do
 			local folder = workspace:FindFirstChild(folderName)
 			if folder then
-				for _, d in ipairs(folder:QueryDescendants("BasePart,ParticleEmitter,Trail,Beam")) do
+				for _, d in ipairs(safeQueryDescendants(folder, "BasePart,ParticleEmitter,Trail,Beam")) do
 					if d:IsA("BasePart") then
 						d.LocalTransparencyModifier = 1
 						d.CastShadow = false
 					else
-						stripVisualInstance(d)
+						pcall(stripVisualInstance, d)
 					end
 				end
 			end
@@ -1454,7 +1452,7 @@ local function startBackgroundServices(maid)
 		-- Time-budgeted sweep over Workspace so applying Potato Mode never freezes the client
 		if Config.PotatoMode then
 			maid:Give(task.spawn(function()
-				local list = workspace:QueryDescendants("BasePart,ParticleEmitter,Trail,Beam,Fire,Smoke,Sparkles,Decal,Texture,SurfaceAppearance,PointLight,SpotLight,SurfaceLight")
+				local list = safeQueryDescendants(workspace, "BasePart,ParticleEmitter,Trail,Beam,Fire,Smoke,Sparkles,Decal,Texture,SurfaceAppearance,PointLight,SpotLight,SurfaceLight")
 				local t0 = os.clock()
 				for _, inst in ipairs(list) do
 					if not Session.Running then
@@ -4789,9 +4787,12 @@ local function start()
 		Session.CurrentState = "InDungeon"
 		Session.Detail = "Initializing Dungeon Auto-Fight / Ult / Train"
 
-		startBackgroundServices(MainMaid)
+		local okBg, errBg = pcall(startBackgroundServices, MainMaid)
+		if not okBg then
+			warn("[KaiTan] startBackgroundServices error:", errBg)
+		end
 
-		StatusHud.Create(
+		local okHud, errHud = pcall(StatusHud.Create,
 			MainMaid,
 			function()
 				Session.Paused = not Session.Paused
@@ -4806,6 +4807,9 @@ local function start()
 			end,
 			stopAll
 		)
+		if not okHud then
+			warn("[KaiTan] StatusHud.Create error:", errHud)
+		end
 
 		-- Throttled HUD refresh loop (1s)
 		MainMaid:Give(task.spawn(function()
@@ -5016,9 +5020,12 @@ local function start()
 		return Session.Running and not Session.Paused and Session.RunId == myRunId
 	end
 
-	startBackgroundServices(MainMaid)
+	local okBg, errBg = pcall(startBackgroundServices, MainMaid)
+	if not okBg then
+		warn("[KaiTan] startBackgroundServices error:", errBg)
+	end
 
-	StatusHud.Create(
+	local okHud, errHud = pcall(StatusHud.Create,
 		MainMaid,
 		function()
 			Session.Paused = not Session.Paused
@@ -5033,6 +5040,9 @@ local function start()
 		end,
 		stopAll
 	)
+	if not okHud then
+		warn("[KaiTan] StatusHud.Create error:", errHud)
+	end
 
 	-- Throttled HUD refresh loop (1s)
 	MainMaid:Give(task.spawn(function()
