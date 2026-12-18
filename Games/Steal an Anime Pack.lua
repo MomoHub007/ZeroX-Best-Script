@@ -18,6 +18,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
 local VirtualUser = game:GetService("VirtualUser")
 local TeleportService = game:GetService("TeleportService")
 local GuiService = game:GetService("GuiService")
@@ -106,8 +107,8 @@ local DefaultConfig = {
 		Enabled = true,
 		Mode = "Hybrid",            -- "Hybrid" (farm between dungeons) or "DungeonOnly"
 		MinSpeed = 50e9,            -- Minimum Speed required before entering Dungeon (50B)
-		IntervalMinutes = 20,        -- Delay 5 minutes after finishing a dungeon before running the next one
-		Rotation = { "Double Dugeons", "Infinity Castle", "Valley Of The End" },
+		IntervalMinutes = 5,        -- Delay 5 minutes after finishing a dungeon before running the next one
+		Rotation = { "Valley Of The End" },
 		ExitAtFloor = 0,            -- 0 = fight until finished/defeated, >0 = exit at this floor
 		MaxRunSeconds = 240,        -- Safety time cap per dungeon run
 		AutoBestTeam = true,        -- Automatically select top 4 units
@@ -135,11 +136,37 @@ local DefaultConfig = {
 		MaxRollsPerPass = 20,       -- Cap rolls per loop pass so other modules stay responsive
 	},
 
+	-- Auto Buy Gamepasses with Essence (all Dungeon passes first, then remaining passes, cheapest -> most expensive)
+	AutoEssencePasses = {
+		Enabled = true,
+	},
+
+	-- Auto Buy Divinity+ Rotation / Admin Restock units with Golden Seal when in stock
+	AutoGoldenSeal = {
+		Enabled = true,
+		MinRarity = "Divinity", -- Buys Divinity (and Above All if in stock) on Rotation or Admin Restock
+	},
+
+	-- Auto Summon Star Shards (x10 on Normal tier whenever StarShardCount >= 50, until depleted)
+	AutoSummon = {
+		Enabled = true,
+		Banner = "Starfall",
+		Tier = "Normal",
+		Count = 10,
+		MinShards = 50,
+		MaxRollsPerPass = 20,
+	},
+
 	-- Inventory & Protection
 	AutoLockRare = true,
 	LockMinRarity = "Mythical",
 	AutoSellTrash = true,
 	SellWhenCapCount = 40,      -- Trigger sell when backpack count >= this
+	TieredPurge = {
+		Enabled = true,
+		SupremeThreshold = 10,  -- If Supreme+ count (Placed + Backpack) > 10, unlock & sell ALL units below Supreme
+		DivinityThreshold = 10, -- If Divinity+ count (Placed + Backpack) > 10, unlock & sell ALL units below Divinity
+	},
 
 	-- Cooldowns (seconds)
 	Cooldowns = {
@@ -151,6 +178,9 @@ local DefaultConfig = {
 		Inventory = 12,
 		TreadmillUpgrade = 8,
 		AutoRoll = 5,
+		EssencePasses = 15,
+		GoldenSeal = 3,
+		AutoSummon = 6,
 	},
 
 	-- Optional Discord Webhook
@@ -351,6 +381,9 @@ function GameBridge.Init()
 			"MutationConfig",
 			"GradeConfig",
 			"TraitConfig",
+			"DungeonShopConfig",
+			"RobuxShopConfig",
+			"SummonConfig",
 		}) do
 			GameBridge.Configs[name] = safeRequire(configs:FindFirstChild(name))
 		end
@@ -1557,7 +1590,60 @@ local function startBackgroundServices(maid)
 		end
 	end
 
-	-- Event-driven Towers/Dungeon State Listener
+	-- Event-driven Towers/Dungeon Event & State Listeners
+	local END_EVENT_KINDS = {
+		Ended = true,
+		End = true,
+		Defeat = true,
+		Lose = true,
+		Lost = true,
+		Victory = true,
+		Win = true,
+		Summary = true,
+		Result = true,
+		Results = true,
+		Finish = true,
+		Finished = true,
+		GameOver = true,
+		Complete = true,
+		Completed = true,
+	}
+
+	local towerEventRem = GameBridge.GetRemote("Towers", "Event")
+	if towerEventRem then
+		local function onTowerEvent(ev)
+			if type(ev) ~= "table" then
+				return
+			end
+			local kind = ev.Kind
+			if kind == "Floor" and ev.Floor ~= nil then
+				Session.Dungeon.Floor = tonumber(ev.Floor) or Session.Dungeon.Floor
+			elseif kind == "Enter" or kind == "Start" or kind == "Spawn" then
+				Session.Dungeon.Active = true
+				Session.Dungeon.Ended = false
+			elseif (type(kind) == "string" and END_EVENT_KINDS[kind]) or ev.Result ~= nil or ev.Victory ~= nil or ev.Won ~= nil then
+				Session.Dungeon.Active = false
+				Session.Dungeon.Ended = true
+				if game.PlaceId ~= 133151378618377 and Config.AutoDungeon and Config.AutoDungeon.Mode ~= "DungeonOnly" then
+					task.defer(function()
+						GameBridge.Fire("Towers", "SetAutoReplay", false)
+						GameBridge.Fire("Towers", "Exit")
+					end)
+				end
+			end
+		end
+		if type(towerEventRem) == "table" and type(towerEventRem.Connect) == "function" then
+			local ok, conn = pcall(function()
+				return towerEventRem:Connect(onTowerEvent)
+			end)
+			if ok and conn then
+				maid:Give(conn)
+			end
+		elseif typeof(towerEventRem) == "Instance" and towerEventRem:IsA("RemoteEvent") then
+			maid:Give(towerEventRem.OnClientEvent:Connect(onTowerEvent))
+		end
+	end
+
 	local towerStateRem = GameBridge.GetRemote("Towers", "State")
 	if towerStateRem then
 		local function onTowerState(state)
@@ -1963,11 +2049,75 @@ local function runFreebies()
 	return true
 end
 
--- 8.2 Inventory Manager (Auto-Lock Rare + Auto-Sell Trash)
-local function classifyBackpackForSale(backpack, minLockRank, protectTopCount)
-	local toLock = {}
-	local candidates = {}
+-- 8.2 Inventory Manager (Auto-Lock Rare + Tiered Purge + Auto-Sell Trash)
+local function getTieredPurgeMinRank(snap)
+	local tp = Config.TieredPurge
+	if not (type(tp) == "table" and tp.Enabled) then
+		return nil
+	end
+	local supremeRank = getRarityRank("Supreme")
+	local divinityRank = getRarityRank("Divinity")
+	local supremePlus = 0
+	local divinityPlus = 0
+	local seen = {}
 
+	local function countFrom(list)
+		if type(list) ~= "table" then
+			return
+		end
+		for _, item in ipairs(list) do
+			if type(item) == "table" and type(item.Id) == "string" and item.Kind == "Character" and not seen[item.Id] then
+				seen[item.Id] = true
+				local rank = getRarityRank(item.Rarity)
+				if rank >= supremeRank then
+					supremePlus += 1
+				end
+				if rank >= divinityRank then
+					divinityPlus += 1
+				end
+			end
+		end
+	end
+
+	countFrom(snap.Placed)
+	countFrom(snap.Backpack)
+
+	local divThresh = tonumber(tp.DivinityThreshold) or 10
+	local supThresh = tonumber(tp.SupremeThreshold) or 10
+	if divinityRank > 0 and divinityPlus > divThresh then
+		return divinityRank
+	end
+	if supremeRank > 0 and supremePlus > supThresh then
+		return supremeRank
+	end
+	return nil
+end
+
+local function classifyBackpackForSale(backpack, minLockRank, protectTopCount, purgeBelowRank)
+	local toUnlock = {}
+	local toLock = {}
+	local toSell = {}
+
+	if type(purgeBelowRank) == "number" and purgeBelowRank > 0 then
+		for _, item in ipairs(backpack) do
+			if type(item) == "table" and type(item.Id) == "string" and item.Kind == "Character" then
+				local rank = getRarityRank(item.Rarity)
+				if rank < purgeBelowRank then
+					if item.Locked == true then
+						table.insert(toUnlock, item.Id)
+					end
+					table.insert(toSell, item.Id)
+				else
+					if item.Locked ~= true then
+						table.insert(toLock, item.Id)
+					end
+				end
+			end
+		end
+		return toUnlock, toLock, toSell
+	end
+
+	local candidates = {}
 	for _, item in ipairs(backpack) do
 		if type(item) == "table" and type(item.Id) == "string" and item.Kind == "Character" then
 			local rank = getRarityRank(item.Rarity)
@@ -1991,14 +2141,13 @@ local function classifyBackpackForSale(backpack, minLockRank, protectTopCount)
 		return a.Score > b.Score
 	end)
 
-	local toSell = {}
 	for i, c in ipairs(candidates) do
 		if i > protectTopCount and not c.Locked then
 			table.insert(toSell, c.Id)
 		end
 	end
 
-	return toLock, toSell
+	return toUnlock, toLock, toSell
 end
 
 local function runInventoryManager(snap)
@@ -2019,9 +2168,27 @@ local function runInventoryManager(snap)
 	local maxEquipped = (packsCfg and tonumber(packsCfg.MaxEquippedOnPlot)) or 8
 	local maxBatch = (sellCfg and tonumber(sellCfg.MaxItems)) or 1000
 	local minLockRank = getRarityRank(Config.LockMinRarity)
-	local toLock, toSell = classifyBackpackForSale(snap.Backpack, minLockRank, maxEquipped)
+	local purgeBelowRank = getTieredPurgeMinRank(snap)
+	local toUnlock, toLock, toSell = classifyBackpackForSale(snap.Backpack, minLockRank, maxEquipped, purgeBelowRank)
 
 	local didWork = false
+
+	if Config.AutoSellTrash and #toUnlock > 0 then
+		Session.CurrentState = "ManageInventory"
+		Session.Detail = string.format("Unlocking %d lower-tier units", #toUnlock)
+		for i = 1, #toUnlock, maxBatch do
+			if i > 1 then
+				task.wait(0.25)
+			end
+			local batchEnd = math.min(i + maxBatch - 1, #toUnlock)
+			local batch = table.move(toUnlock, i, batchEnd, 1, {})
+			local ok = GameBridge.Invoke("Economy", "SetLocked", { Ids = batch, On = false })
+			if ok then
+				didWork = true
+			end
+		end
+		task.wait(0.2)
+	end
 
 	if Config.AutoLockRare and #toLock > 0 then
 		Session.CurrentState = "ManageInventory"
@@ -2041,7 +2208,7 @@ local function runInventoryManager(snap)
 
 	if Config.AutoSellTrash and #toSell > 0 then
 		Session.CurrentState = "ManageInventory"
-		Session.Detail = string.format("Selling %d trash units", #toSell)
+		Session.Detail = string.format("Selling %d units", #toSell)
 		for i = 1, #toSell, maxBatch do
 			if i > 1 then
 				task.wait(0.25)
@@ -2872,28 +3039,80 @@ local function hasTargetTrait(traitName, targetMap)
 	return targetMap[traitName] == true
 end
 
-local function getUnitRawDungeonPower(item)
+local DUNGEON_NEVER_PLAYABLE = {
+	Tatsumaki = true,
+	["Doctor Doom"] = true,
+	Thanos = true,
+	Griffith = true,
+	Femto = true,
+}
+
+local DUNGEON_NO_TEAM_STAGES = {
+	Dungeons = true,
+	DungeonPack = true,
+	InfinityCastle = true,
+	ValleyOfTheEnd = true,
+}
+
+local function isUnitDungeonPlayable(item)
+	if type(item) ~= "table" then
+		return false
+	end
+	local charName = item.CharacterName
+	if type(charName) ~= "string" or charName == "" then
+		return false
+	end
+
 	local towerUtil = GameBridge.TowerUtil
 	if type(towerUtil) == "table" then
-		if type(towerUtil.NeverPlayable) == "table" and towerUtil.NeverPlayable[item.CharacterName] then
-			return nil
+		if type(towerUtil.NeverPlayable) == "table" and towerUtil.NeverPlayable[charName] then
+			return false
 		end
 		if type(towerUtil.IsPlayable) == "function" then
-			local okPlay, playable = pcall(towerUtil.IsPlayable, item.CharacterName)
-			if okPlay and not playable then
-				return nil
+			local okPlay, playable = pcall(towerUtil.IsPlayable, charName)
+			if okPlay then
+				return playable == true
 			end
 		end
-		if type(towerUtil.GetStats) == "function" then
-			local rawItem = table.clone(item)
-			rawItem.Trait = nil
-			rawItem.Grade = nil
-			local okStats, stats = pcall(towerUtil.GetStats, rawItem)
-			if okStats and type(stats) == "table" then
-				local dmg = tonumber(stats.Damage) or 0
-				local hp = tonumber(stats.Health) or 0
-				return dmg + hp
+	end
+
+	if DUNGEON_NEVER_PLAYABLE[charName] then
+		return false
+	end
+	if item.Stage and DUNGEON_NO_TEAM_STAGES[tostring(item.Stage)] then
+		return false
+	end
+
+	local charCfg = GameBridge.Configs.CharacterConfig
+	if type(charCfg) == "table" then
+		local def = (type(charCfg.Get) == "function" and charCfg.Get(charName))
+			or (type(charCfg.Characters) == "table" and charCfg.Characters[charName])
+			or charCfg[charName]
+		if type(def) == "table" then
+			local noTeam = (type(towerUtil) == "table" and type(towerUtil.NoTeamStages) == "table") and towerUtil.NoTeamStages or DUNGEON_NO_TEAM_STAGES
+			if noTeam[tostring(def.Stage)] or noTeam[tostring(def.AssetStage)] then
+				return false
 			end
+		end
+	end
+
+	return true
+end
+
+local function getUnitRawDungeonPower(item)
+	if not isUnitDungeonPlayable(item) then
+		return nil
+	end
+	local towerUtil = GameBridge.TowerUtil
+	if type(towerUtil) == "table" and type(towerUtil.GetStats) == "function" then
+		local rawItem = table.clone(item)
+		rawItem.Trait = nil
+		rawItem.Grade = nil
+		local okStats, stats = pcall(towerUtil.GetStats, rawItem)
+		if okStats and type(stats) == "table" then
+			local dmg = tonumber(stats.Damage) or 0
+			local hp = tonumber(stats.Health) or 0
+			return dmg + hp
 		end
 	end
 	local rank = getRarityRank(item.Rarity)
@@ -3025,7 +3244,393 @@ local function runAutoRoll(snap, isActiveFn)
 	return didWork
 end
 
+-- 8.745 Auto Buy Gamepasses with Essence (Dungeon passes first, then remaining passes, cheapest -> most expensive)
+local FALLBACK_PASS_CATALOG = {
+	DungeonDamage2 = { ProductId = 3734133145, DisplayName = "x2 Damage", Attribute = "RobuxDungeonDamage2", Dungeon = true, FallbackEssence = 7 },
+	DungeonFast = { ProductId = 3734133355, DisplayName = "Fast Dugeon", Attribute = "RobuxDungeonFast", Dungeon = true, FallbackEssence = 7 },
+	DungeonGems2 = { ProductId = 3734133264, DisplayName = "x2 Gems", Attribute = "RobuxDungeonGems2", Dungeon = true, FallbackEssence = 8 },
+	DungeonLuck2 = { ProductId = 3734133091, DisplayName = "x2 Dugeon Luck", Attribute = "RobuxDungeonLuck2", Dungeon = true, FallbackEssence = 9 },
+	Roll2 = { ProductId = 3728187318, DisplayName = "+2 Roll", Attribute = "RobuxRoll2", Dungeon = false, FallbackEssence = 3 },
+	VIP = { ProductId = 3728187546, DisplayName = "VIP", Attribute = "RobuxVIP", Dungeon = false, FallbackEssence = 4 },
+	Luck2 = { ProductId = 3722465436, DisplayName = "x2 Luck", Attribute = "RobuxLuck2", Dungeon = false, FallbackEssence = 7 },
+	Cash2 = { ProductId = 3722465496, DisplayName = "x2 Money", Attribute = "RobuxCash2", Dungeon = false, FallbackEssence = 7 },
+	Growth2 = { ProductId = 3722465578, DisplayName = "x2 Growth", Attribute = "RobuxGrowth2", Dungeon = false, FallbackEssence = 7 },
+	Mutation2 = { ProductId = 3728187211, DisplayName = "x2 Mutation", Attribute = "RobuxMutation2", Dungeon = false, FallbackEssence = 10 },
+	Luck4 = { ProductId = 3722465326, DisplayName = "x4 Luck", Attribute = "RobuxLuck4", Dungeon = false, FallbackEssence = 12 },
+	TraitsLuck2 = { ProductId = 3743905253, DisplayName = "x2 Traits Luck", Attribute = "RobuxTraitsLuck2", Dungeon = false, FallbackEssence = 13 },
+	GradesLuck2 = { ProductId = 3738435332, DisplayName = "x2 Grades Luck + Faster Rolls", Attribute = "RobuxGradesLuck2", Dungeon = false, FallbackEssence = 20 },
+}
+
+local _essenceCostCache = {}
+
+local function getPassEssenceCost(productId, key, robuxPerEssence)
+	if type(productId) ~= "number" or productId <= 0 then
+		return nil
+	end
+	if _essenceCostCache[productId] ~= nil then
+		return _essenceCostCache[productId]
+	end
+	local rate = (type(robuxPerEssence) == "number" and robuxPerEssence > 0) and robuxPerEssence or 40
+	local ok, info = pcall(MarketplaceService.GetProductInfo, MarketplaceService, productId, Enum.InfoType.Product)
+	if ok and type(info) == "table" and type(info.PriceInRobux) == "number" and info.PriceInRobux > 0 then
+		local cost = math.max(1, math.ceil(info.PriceInRobux / rate))
+		_essenceCostCache[productId] = cost
+		return cost
+	end
+	local fb = FALLBACK_PASS_CATALOG[key]
+	if fb and type(fb.FallbackEssence) == "number" then
+		return fb.FallbackEssence
+	end
+	return nil
+end
+
+local function isPassOwned(key, info, inv)
+	if type(info) == "table" and type(info.Attribute) == "string" and info.Attribute ~= "" then
+		if LocalPlayer:GetAttribute(info.Attribute) == true then
+			return true
+		end
+	end
+	if LocalPlayer:GetAttribute("Robux" .. tostring(key)) == true then
+		return true
+	end
+	if type(inv) == "table" and type(inv.Passes) == "table" then
+		for _, entry in ipairs(inv.Passes) do
+			if type(entry) == "table" and entry.PassName == key then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function runAutoBuyEssencePasses(isActiveFn)
+	local cfg = Config.AutoEssencePasses
+	if not (cfg and cfg.Enabled) then
+		return false
+	end
+	if not canRunCooldown("EssencePasses", Config.Cooldowns.EssencePasses or 15) then
+		return false
+	end
+
+	local essence = math.floor(tonumber(LocalPlayer:GetAttribute("EssenceCount")) or 0)
+	if essence <= 0 then
+		return false
+	end
+
+	local dsc = GameBridge.Configs.DungeonShopConfig
+	local rsc = GameBridge.Configs.RobuxShopConfig
+	if type(dsc) == "table" and type(dsc.GetEssenceBuys) == "function" then
+		local okB, _, waitSec = pcall(dsc.GetEssenceBuys, GameBridge.GetData("Monetization"), workspace:GetServerTimeNow())
+		if okB and type(waitSec) == "number" and waitSec > 0 then
+			return false
+		end
+	end
+	local robuxPerEssence = (type(dsc) == "table" and type(dsc.Essence) == "table" and tonumber(dsc.Essence.Robux)) or 40
+	local passKeys = (type(dsc) == "table" and type(dsc.Passes) == "table" and #dsc.Passes > 0) and dsc.Passes or {
+		"DungeonDamage2", "DungeonFast", "DungeonGems2", "DungeonLuck2",
+		"Roll2", "VIP", "Luck2", "Cash2", "Growth2", "Mutation2", "Luck4", "TraitsLuck2", "GradesLuck2",
+	}
+
+	local inv = GameBridge.GetData("Inventory")
+	local dungeonMissing = {}
+	local otherMissing = {}
+
+	for _, key in ipairs(passKeys) do
+		local liveInfo = (type(rsc) == "table" and type(rsc.Passes) == "table") and rsc.Passes[key] or nil
+		local fbInfo = FALLBACK_PASS_CATALOG[key]
+		local info = liveInfo or fbInfo
+		if type(info) == "table" then
+			local prodId = tonumber(info.ProductId) or (fbInfo and fbInfo.ProductId) or 0
+			local isDungeon = (liveInfo and liveInfo.Dungeon == true) or (fbInfo and fbInfo.Dungeon == true) or false
+			if prodId > 0 and not isPassOwned(key, info, inv) then
+				local cost = getPassEssenceCost(prodId, key, robuxPerEssence)
+				if cost and cost > 0 then
+					local entry = {
+						Key = key,
+						Name = tostring(info.DisplayName or key),
+						ProductId = prodId,
+						Cost = cost,
+					}
+					if isDungeon then
+						table.insert(dungeonMissing, entry)
+					else
+						table.insert(otherMissing, entry)
+					end
+				end
+			end
+		end
+	end
+
+	local function sortCheapest(a, b)
+		if a.Cost ~= b.Cost then
+			return a.Cost < b.Cost
+		end
+		return a.Key < b.Key
+	end
+
+	table.sort(dungeonMissing, sortCheapest)
+	table.sort(otherMissing, sortCheapest)
+
+	-- Strict group priority: finish ALL Dungeon passes before buying any non-Dungeon pass
+	local targetList = (#dungeonMissing > 0) and dungeonMissing or otherMissing
+	if #targetList == 0 then
+		return false
+	end
+
+	local didWork = false
+	local hitLimit = false
+	for _, pass in ipairs(targetList) do
+		if not isActiveFn() then
+			break
+		end
+		if essence < pass.Cost then
+			-- Sorted cheapest-first, so cannot afford this or any later pass in the group
+			break
+		end
+
+		Session.CurrentState = "BuyEssencePass"
+		Session.Detail = string.format("Buying %s (%d Essence)", pass.Name, pass.Cost)
+		local ok, res = GameBridge.Invoke("Monetization", "BuyWithEssence", {
+			ProductId = pass.ProductId,
+			Expected = pass.Cost,
+		})
+		if ok and type(res) == "table" and res.Success then
+			didWork = true
+			Session.Counts.ShopBuys += 1
+			task.wait(0.3)
+			essence = math.floor(tonumber(LocalPlayer:GetAttribute("EssenceCount")) or math.max(0, essence - pass.Cost))
+		else
+			local reason = type(res) == "table" and tostring(res.Reason or "") or ""
+			if reason == "Limited" or reason == "SoldOut" then
+				hitLimit = true
+			end
+			break
+		end
+	end
+
+	-- If we finished buying in Group 1 and still have leftover Essence, allow immediate re-check for Group 2
+	if didWork and not hitLimit and essence > 0 then
+		Session.LastRun.EssencePasses = 0
+	end
+
+	return didWork
+end
+
+-- 8.746 Auto Summon Star Shards (x10 Normal when StarShardCount >= 50, until depleted)
+local function runAutoSummon(isActiveFn)
+	local cfg = Config.AutoSummon
+	if not (cfg and cfg.Enabled) then
+		return false
+	end
+	if not canRunCooldown("AutoSummon", Config.Cooldowns.AutoSummon or 6) then
+		return false
+	end
+
+	local summonCfg = GameBridge.Configs.SummonConfig
+	local banner = tostring(cfg.Banner or "Starfall")
+	local tier = tostring(cfg.Tier or "Normal")
+	local count = math.max(1, tonumber(cfg.Count) or 10)
+	local unitCost = 5
+	if type(summonCfg) == "table" and type(summonCfg.Tiers) == "table" then
+		for _, t in ipairs(summonCfg.Tiers) do
+			if type(t) == "table" and t.Id == tier and tonumber(t.Cost) then
+				unitCost = tonumber(t.Cost)
+				break
+			end
+		end
+	end
+	local batchCost = unitCost * count
+	local minShards = math.max(tonumber(cfg.MinShards) or 50, batchCost)
+	local delaySec = math.max(0.65, (type(summonCfg) == "table" and tonumber(summonCfg.RateLimit)) or 0.6)
+	local maxRolls = math.max(1, tonumber(cfg.MaxRollsPerPass) or 20)
+
+	local shards = math.floor(tonumber(LocalPlayer:GetAttribute("StarShardCount")) or 0)
+	if shards < minShards then
+		return false
+	end
+
+	local rollsDone = 0
+	local didWork = false
+	while isActiveFn() and shards >= batchCost and rollsDone < maxRolls do
+		Session.CurrentState = "AutoSummon"
+		Session.Detail = string.format("Summon %s x%d (Shards: %d)", tier, count, shards)
+		local ok, res = GameBridge.Invoke("Summon", "Roll", {
+			Count = count,
+			Tier = tier,
+			Banner = banner,
+		})
+		rollsDone += 1
+		if ok and type(res) == "table" and res.Success then
+			didWork = true
+			task.wait(delaySec)
+			shards = math.floor(tonumber(LocalPlayer:GetAttribute("StarShardCount")) or math.max(0, shards - batchCost))
+		else
+			break
+		end
+	end
+
+	-- If still enough Star Shards after hitting pass cap, allow continuing right away on next loop tick
+	if didWork and shards >= batchCost then
+		Session.LastRun.AutoSummon = 0
+	end
+
+	return didWork
+end
+
+-- 8.747 Auto Buy Divinity+ Units with Golden Seal on Rotation / Admin Restock
+local _sealDoneKeys = {}
+
+local function runAutoBuyGoldenSeal(isActiveFn)
+	local cfg = Config.AutoGoldenSeal
+	if not (cfg and cfg.Enabled) then
+		return false
+	end
+	if not canRunCooldown("GoldenSeal", Config.Cooldowns.GoldenSeal or 3) then
+		return false
+	end
+
+	local seals = math.floor(tonumber(LocalPlayer:GetAttribute("GoldenSealCount")) or 0)
+	if seals <= 0 then
+		return false
+	end
+
+	local dsc = GameBridge.Configs.DungeonShopConfig
+	local sd = GameBridge.ServerData
+	if type(dsc) ~= "table" or type(dsc.Offers) ~= "table" or type(sd) ~= "table" or type(sd.Get) ~= "function" then
+		return false
+	end
+
+	local stockDataKey = (type(dsc.ExclusiveStock) == "table" and dsc.ExclusiveStock.DataKey) or "ExclusiveStock"
+	local okS, stockMap = pcall(sd.Get, stockDataKey)
+	if not okS or type(stockMap) ~= "table" then
+		return false
+	end
+	local loadingMap = type(stockMap._Loading) == "table" and stockMap._Loading or nil
+
+	local minRank = getRarityRank(cfg.MinRarity or "Divinity")
+	local now = workspace:GetServerTimeNow()
+	local targets = {}
+	local seenKeys = {}
+
+	local function considerUnit(unitName, stockKey, maxStock)
+		if type(unitName) ~= "string" or type(stockKey) ~= "string" or seenKeys[stockKey] or _sealDoneKeys[stockKey] then
+			return
+		end
+		seenKeys[stockKey] = true
+		if loadingMap and loadingMap[stockKey] == true then
+			return
+		end
+		local offer = dsc.Offers[unitName]
+		local prodId = type(offer) == "table" and tonumber(offer.ProductId) or 0
+		if prodId <= 0 then
+			return
+		end
+		local rarity = (type(dsc.RotationRarity) == "function" and dsc.RotationRarity(unitName))
+			or GameBridge.GetCharacterRarity(unitName)
+		local rank = getRarityRank(rarity)
+		if rank < minRank then
+			return
+		end
+		local cap = tonumber(maxStock) or (type(dsc.RotationStock) == "function" and tonumber(dsc.RotationStock(unitName))) or 0
+		local sold = tonumber(stockMap[stockKey]) or 0
+		local left = math.max(0, cap - sold)
+		if left <= 0 then
+			return
+		end
+		table.insert(targets, {
+			Name = unitName,
+			Rarity = tostring(rarity),
+			Rank = rank,
+			ProductId = prodId,
+			StockKey = stockKey,
+			MaxStock = cap,
+			Left = left,
+		})
+	end
+
+	-- 1) Check active Admin Restock first
+	local arDataKey = (type(dsc.AdminRestock) == "table" and dsc.AdminRestock.DataKey) or "AdminRestock"
+	local okAr, ar = pcall(sd.Get, arDataKey)
+	if okAr and type(ar) == "table" and type(ar.Unit) == "string" then
+		local endsAt = tonumber(ar.EndsAt)
+		if not endsAt or now < endsAt then
+			local arKey = (type(dsc.AdminRestockKey) == "function" and dsc.AdminRestockKey(ar)) or ar.Key
+			if type(arKey) == "string" then
+				considerUnit(ar.Unit, arKey, tonumber(ar.Stock))
+			end
+		end
+	end
+
+	-- 2) Check current Shop Rotation units
+	if type(dsc.RotationCycle) == "function" and type(dsc.GetRotation) == "function" and type(dsc.RotationStockKey) == "function" then
+		local okC, cycle = pcall(dsc.RotationCycle, now)
+		if okC and type(cycle) == "number" then
+			local okR, rotList = pcall(dsc.GetRotation, cycle)
+			if okR and type(rotList) == "table" then
+				for _, unitName in ipairs(rotList) do
+					local okK, sKey = pcall(dsc.RotationStockKey, unitName, cycle)
+					if okK and type(sKey) == "string" then
+						considerUnit(unitName, sKey, nil)
+					end
+				end
+			end
+		end
+	end
+
+	if #targets == 0 then
+		return false
+	end
+
+	-- Prioritize highest rarity first (e.g. Above All > Divinity)
+	table.sort(targets, function(a, b)
+		if a.Rank ~= b.Rank then
+			return a.Rank > b.Rank
+		end
+		return a.Name < b.Name
+	end)
+
+	local didWork = false
+	for _, u in ipairs(targets) do
+		if not isActiveFn() or seals <= 0 then
+			break
+		end
+		Session.CurrentState = "BuyGoldenSeal"
+		Session.Detail = string.format("Seal: Buying %s (%d/%d left)", u.Name, u.Left, u.MaxStock)
+		local ok, res = GameBridge.Invoke("Monetization", "BuyWithSeal", u.ProductId)
+		if ok and type(res) == "table" and res.Success then
+			_sealDoneKeys[u.StockKey] = true
+			Session.Counts.ShopBuys += 1
+			didWork = true
+			task.wait(0.3)
+			seals = math.floor(tonumber(LocalPlayer:GetAttribute("GoldenSealCount")) or math.max(0, seals - 1))
+		else
+			local reason = type(res) == "table" and tostring(res.Reason or "") or ""
+			if reason == "Limited" or reason == "SoldOut" or reason == "RobuxOnly" or reason == "NotSold" then
+				_sealDoneKeys[u.StockKey] = true
+			end
+		end
+	end
+
+	return didWork
+end
+
 -- 8.75 Auto Dungeon / Towers (Hybrid every 5 min or DungeonOnly, Auto Best Team, Auto Battle + Dungeon Potions)
+local function getUnitCombatPower(item)
+	if not isUnitDungeonPlayable(item) then
+		return nil
+	end
+	local towerUtil = GameBridge.TowerUtil
+	if type(towerUtil) == "table" and type(towerUtil.GetStats) == "function" then
+		local okStats, stats = pcall(towerUtil.GetStats, item)
+		if okStats and type(stats) == "table" then
+			local dmg = tonumber(stats.Damage) or 0
+			local hp = tonumber(stats.Health) or 0
+			return dmg + hp
+		end
+	end
+	return getUnitRawDungeonPower(item)
+end
+
 local function pickBestTowerTeam(snap)
 	local towerCfg = GameBridge.Configs.TowerConfig
 	local teamSize = (towerCfg and tonumber(towerCfg.TeamSize)) or 4
@@ -3036,13 +3641,15 @@ local function pickBestTowerTeam(snap)
 		for _, item in ipairs(list) do
 			if type(item) == "table" and type(item.Id) == "string" and item.Kind == "Character" and not seen[item.Id] then
 				seen[item.Id] = true
-				local rank = getRarityRank(item.Rarity)
-				local weight = tonumber(item.Weight) or 0
-				local mutBonus = (type(item.Mutation) == "string" and item.Mutation ~= "") and 50000 or 0
-				table.insert(candidates, {
-					Id = item.Id,
-					Score = rank * 100000 + weight + mutBonus,
-				})
+				local power = getUnitCombatPower(item)
+				if power and power > 0 then
+					table.insert(candidates, {
+						Id = item.Id,
+						RarityRank = getRarityRank(item.Rarity),
+						Power = power,
+						Weight = tonumber(item.Weight) or 0,
+					})
+				end
 			end
 		end
 	end
@@ -3050,8 +3657,18 @@ local function pickBestTowerTeam(snap)
 	addFrom(snap.Placed)
 	addFrom(snap.Backpack)
 
+	-- Strict priority: highest Rarity first, then highest actual combat power (Damage + Health)
 	table.sort(candidates, function(a, b)
-		return a.Score > b.Score
+		if a.RarityRank ~= b.RarityRank then
+			return a.RarityRank > b.RarityRank
+		end
+		if a.Power ~= b.Power then
+			return a.Power > b.Power
+		end
+		if a.Weight ~= b.Weight then
+			return a.Weight > b.Weight
+		end
+		return a.Id < b.Id
 	end)
 
 	local ids = {}
@@ -3121,7 +3738,7 @@ local function getDungeonRotation()
 		table.sort(list)
 	end
 	if #list == 0 then
-		list = { "Double Dugeons", "Infinity Castle", "Valley Of The End" }
+		list = { "Valley Of The End" }
 	end
 	return list
 end
@@ -3845,7 +4462,7 @@ function StatusHud.Create(maid, onTogglePause, onToggleRender, onStop)
 	local dungCard = makeStyledCard(root, UDim2.fromOffset(326, 84), UDim2.fromOffset(440, 332), Color3.fromRGB(145, 85, 255))
 	-- Left half: Dungeon
 	makeText(dungCard, "⚔ Dungeon", UDim2.fromOffset(150, 16), UDim2.fromOffset(10, 5), 12, Color3.fromRGB(255, 200, 120), true)
-	refs.DungeonNext = makeText(dungCard, "Next : Double Dugeons", UDim2.fromOffset(155, 15), UDim2.fromOffset(10, 23), 10, Color3.fromRGB(220, 205, 255), false)
+	refs.DungeonNext = makeText(dungCard, "Next : Valley Of The End", UDim2.fromOffset(155, 15), UDim2.fromOffset(10, 23), 10, Color3.fromRGB(220, 205, 255), false)
 	refs.DungeonTimer = makeText(dungCard, "Delay : 05:00", UDim2.fromOffset(150, 16), UDim2.fromOffset(10, 39), 11, Color3.fromRGB(255, 220, 95), true)
 	makeActionBtn(dungCard, "Enter Now", UDim2.fromOffset(145, 21), UDim2.fromOffset(10, 57), Color3.fromRGB(125, 65, 240), Color3.fromRGB(80, 40, 180), function()
 		Session.Dungeon.LastRunAt = 1
@@ -4036,7 +4653,7 @@ function StatusHud.Refresh(snap)
 
 	-- Dungeon countdown & Potions/Gifts summary
 	local rot = getDungeonRotation()
-	local nextName = rot[((Session.Dungeon.RotationIndex - 1) % #rot) + 1] or "Double Dugeons"
+	local nextName = rot[((Session.Dungeon.RotationIndex - 1) % #rot) + 1] or "Valley Of The End"
 	R.DungeonNext.Text = "Next : " .. nextName
 	local minDungeonSpeed = tonumber(Config.AutoDungeon.MinSpeed) or 0
 	if game.PlaceId ~= 133151378618377 then
@@ -4130,7 +4747,34 @@ local function start()
 			local cfg = Config.AutoDungeon
 			local ultCount = 0
 			local introFired = false
+			local fightStarted = false
+			local exitingDungeon = false
+			local lastExitFire = 0
 			local lastTrainTry = 0
+
+			local function hasDungeonResultScreen()
+				local pg = LocalPlayer:FindFirstChild("PlayerGui")
+				if not pg then
+					return false
+				end
+				for _, gui in ipairs(pg:GetChildren()) do
+					if gui:IsA("ScreenGui") and gui.Enabled then
+						local gName = gui.Name:lower()
+						if gName:find("dungeon") or gName:find("tower") or gName:find("result") or gName:find("summary") then
+							for _, d in ipairs(gui:GetDescendants()) do
+								if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+									local txt = type(d.Text) == "string" and d.Text:upper() or ""
+									if txt == "DEFEAT" or txt == "DEFEATED" or txt == "YOU LOST" or txt == "VICTORY"
+										or txt == "RETRY" or txt == "PLAY AGAIN" or txt:find("DEFEAT") or txt:find("RETURN TO LOBBY") then
+										return true
+									end
+								end
+							end
+						end
+					end
+				end
+				return false
+			end
 
 			while Session.Running and Session.RunId == myRunId do
 				if Session.Paused then
@@ -4144,6 +4788,27 @@ local function start()
 					local snap = GameBridge.GetSnapshot()
 					saveDungeonRotationState()
 
+					local wantReplay = cfg.Mode == "DungeonOnly"
+					local exitAtFloor = tonumber(cfg.ExitAtFloor) or 0
+					local shouldExitNow = (not wantReplay) and (
+						exitingDungeon
+						or Session.Dungeon.Ended
+						or (exitAtFloor > 0 and Session.Dungeon.Floor >= exitAtFloor)
+						or (fightStarted and hasDungeonResultScreen())
+					)
+
+					if shouldExitNow then
+						exitingDungeon = true
+						Session.CurrentState = "ExitingDungeon"
+						Session.Detail = "Dungeon ended — returning to Lobby..."
+						if os.clock() - lastExitFire >= 1.5 then
+							lastExitFire = os.clock()
+							GameBridge.Fire("Towers", "SetAutoReplay", false)
+							GameBridge.Fire("Towers", "Exit")
+						end
+						return
+					end
+
 					-- 1) Keep Dungeon potions active
 					if canRunCooldown("DungeonPotionSync", 6) then
 						syncPotions({
@@ -4155,31 +4820,41 @@ local function start()
 						})
 					end
 
-					-- 2) Auto-Fight: skip intro, StartNow, SetAuto(true), target active enemy
+					-- 2) Auto-Fight: skip intro, StartNow (only before fight starts), SetAuto(true), enforce SetAutoReplay
+					local df = workspace:FindFirstChild("DungeonFighters")
+					local enemiesFolder = df and df:FindFirstChild("Enemies")
+					local enemyList = enemiesFolder and enemiesFolder:GetChildren() or {}
+					if #enemyList > 0 then
+						fightStarted = true
+					end
+
 					if cfg.AutoFight ~= false then
 						if not introFired then
 							introFired = true
 							GameBridge.Fire("Towers", "IntroDone")
 							GameBridge.Fire("Towers", "StartNow")
 							GameBridge.Fire("Towers", "SetAuto", true)
-							GameBridge.Fire("Towers", "SetAutoReplay", cfg.Mode == "DungeonOnly")
+							GameBridge.Fire("Towers", "SetAutoReplay", wantReplay)
 						elseif canRunCooldown("DungeonStartPulse", 4) then
-							GameBridge.Fire("Towers", "StartNow")
+							if not fightStarted then
+								GameBridge.Fire("Towers", "StartNow")
+							end
 							GameBridge.Fire("Towers", "SetAuto", true)
+							if not wantReplay then
+								GameBridge.Fire("Towers", "SetAutoReplay", false)
+							end
 						end
 
 						-- Focus-target living enemies in Workspace.DungeonFighters.Enemies
-						local df = workspace:FindFirstChild("DungeonFighters")
-						local enemiesFolder = df and df:FindFirstChild("Enemies")
-						if enemiesFolder then
-							for _, enemy in ipairs(enemiesFolder:GetChildren()) do
-								local eId = enemy:GetAttribute("Id") or enemy:GetAttribute("EnemyId") or enemy.Name
-								if eId then
-									GameBridge.Fire("Towers", "Target", eId)
-									break
-								end
+						for _, enemy in ipairs(enemyList) do
+							local eId = enemy:GetAttribute("Id") or enemy:GetAttribute("EnemyId") or enemy.Name
+							if eId then
+								GameBridge.Fire("Towers", "Target", eId)
+								break
 							end
 						end
+					elseif not wantReplay and canRunCooldown("DungeonReplayOff", 4) then
+						GameBridge.Fire("Towers", "SetAutoReplay", false)
 					end
 
 					-- 3) Auto Use Ult: enable SetAutoUlt + directly fire Towers.Ult(unitId) for all fighters
@@ -4226,6 +4901,14 @@ local function start()
 							})
 						end
 					end
+
+					-- 5) Auto Buy Essence Gamepasses, Golden Seal Divinity+, & Auto Summon Star Shards inside Dungeon too
+					local function isDungeonActive()
+						return Session.Running and not Session.Paused and Session.RunId == myRunId
+					end
+					runAutoBuyEssencePasses(isDungeonActive)
+					runAutoBuyGoldenSeal(isDungeonActive)
+					runAutoSummon(isDungeonActive)
 
 					local df = workspace:FindFirstChild("DungeonFighters")
 					local enemyCount = (df and df:FindFirstChild("Enemies")) and #df.Enemies:GetChildren() or 0
@@ -4322,6 +5005,15 @@ local function start()
 
 				-- 4.2 Auto Roll Grade & Trait for top 4 raw-power dungeon units
 				runAutoRoll(snap, isActive)
+
+				-- 4.3 Auto Buy Gamepasses with Essence (Dungeon passes first, then remaining passes)
+				runAutoBuyEssencePasses(isActive)
+
+				-- 4.35 Auto Buy Divinity+ units with Golden Seal when in stock (Rotation / Admin Restock)
+				runAutoBuyGoldenSeal(isActive)
+
+				-- 4.4 Auto Summon Star Shards (x10 Normal when >= 50, until depleted)
+				runAutoSummon(isActive)
 
 				-- 4.5 Auto Open Owned Christmas Gifts
 				runChristmasOpenGifts()
