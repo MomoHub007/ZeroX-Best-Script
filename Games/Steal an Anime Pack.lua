@@ -122,10 +122,9 @@ local DefaultConfig = {
 		Enabled = true,
 		RollGrade = true,
 		RollTrait = true,
-		TopCount = 4,
+		TopCount = 5,
 		MinGrade = "Z",             -- Stop rolling Grade at Z or higher (Z, Z+, God, Infinity, Omega, Dragon, Emperor, Demon, Sigma)
 		TargetTraits = {
-			Blessed = true,
 			Lucky = true,
 		},
 		MaxRollsPerPass = 0,        -- 0 = roll continuously until target reached or out of Gems/TraitRerolls
