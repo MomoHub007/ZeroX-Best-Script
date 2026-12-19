@@ -25,15 +25,29 @@
 	local okCoreSvc, CoreGuiSvc = pcall(game.GetService, game, "CoreGui")
 	local CoreGui: Instance? = okCoreSvc and CoreGuiSvc or nil
 
-	local isMobileClient = false
+	local isIOSClient = false
 	do
 		local okPlat, plat = pcall(function()
 			return UserInputService:GetPlatform()
 		end)
-		if okPlat and (plat == Enum.Platform.IOS or plat == Enum.Platform.Android) then
-			isMobileClient = true
-		elseif UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
-			isMobileClient = true
+		if okPlat and (plat == Enum.Platform.IOS or tostring(plat) == "Enum.Platform.IOS") then
+			isIOSClient = true
+		elseif not okPlat then
+			local execName = ""
+			if type(identifyexecutor) == "function" then
+				local okE, name = pcall(identifyexecutor)
+				if okE and type(name) == "string" then
+					execName = string.lower(name)
+				end
+			elseif type(getexecutorname) == "function" then
+				local okE, name = pcall(getexecutorname)
+				if okE and type(name) == "string" then
+					execName = string.lower(name)
+				end
+			end
+			if string.find(execName, "ios", 1, true) or string.find(execName, "appleware", 1, true) then
+				isIOSClient = true
+			end
 		end
 	end
 
@@ -185,8 +199,8 @@
 		},
 		GamePass = {
 			unlockAll = true,
-			-- Off by default: Defs.HasPass already unlocks client-side pass checks; hooking MarketplaceService C-closures crashes mobile executors (Delta/Codex/Arceus)
-			hookMarketplace = false,
+			-- Hook MarketplaceService.UserOwnsGamePassAsync on PC/Android (automatically disabled on iOS to prevent Delta iOS native crashes)
+			hookMarketplace = true,
 		},
 		Tutorial = {
 			enabled = true,
@@ -573,9 +587,9 @@
 			disableAnimations = true,
 			-- Turns on built-in AutoSkip for summon animations
 			skipSummonAnim = true,
-			-- Lock client FPS cap via setfpscap on PC (0 or nil = disabled; skipped on mobile to avoid native executor crashes)
+			-- Lock client FPS cap via setfpscap on PC/Android (0 or nil = disabled; automatically skipped on iOS to avoid Delta iOS crashes)
 			lockFps = 20,
-			allowMobileFpsCap = false,
+			allowIOSFpsCap = false,
 		},
 	}
 
@@ -818,9 +832,9 @@
 			end
 		end
 
-		-- Opt-in only on PC: hooking yielding C-closure MarketplaceService.UserOwnsGamePassAsync crashes mobile executors (Delta iOS/Android, Codex, Arceus)
-		if Config.GamePass.hookMarketplace == true
-			and not isMobileClient
+		-- Automatically skipped on iOS: hooking yielding C-closure MarketplaceService.UserOwnsGamePassAsync crashes Delta iOS
+		if Config.GamePass.hookMarketplace ~= false
+			and not isIOSClient
 			and type(hookfunction) == "function"
 			and type(newcclosure) == "function"
 			and not env._OrigUserOwnsGP
@@ -871,7 +885,7 @@
 	}
 
 	local function canUseFpsCap(): boolean
-		return type(setfpscap) == "function" and (not isMobileClient or Config.Performance.allowMobileFpsCap == true)
+		return type(setfpscap) == "function" and (not isIOSClient or Config.Performance.allowIOSFpsCap == true)
 	end
 
 	local function setCutLayerVisible(visible: boolean)
@@ -949,14 +963,14 @@
 			end
 		end
 
-		-- 3. Lock FPS cap on PC (skipped automatically on mobile executors where setfpscap causes native crashes)
+		-- 3. Lock FPS cap on PC/Android (skipped automatically on iOS where setfpscap causes Delta iOS native crashes)
 		local targetFps = tonumber(Config.Performance.lockFps)
 		if targetFps and targetFps > 0 and canUseFpsCap() then
 			pcall(setfpscap, math.floor(targetFps))
 			env._APL_FpsLocked = true
 		end
 
-		logDebug(("Applied SpeedAndNoAnim (Clock.k=%s, noAnim=%s, lockFps=%s)."):format(tostring(scale), tostring(Config.Performance.disableAnimations), tostring(canUseFpsCap() and (targetFps or "off") or "mobile-skip")))
+		logDebug(("Applied SpeedAndNoAnim (Clock.k=%s, noAnim=%s, lockFps=%s)."):format(tostring(scale), tostring(Config.Performance.disableAnimations), tostring(canUseFpsCap() and (targetFps or "off") or "ios-skip")))
 	end
 
 	function SpeedAndNoAnim.Restore()
@@ -5898,7 +5912,7 @@
 			HUD.Build(maid, Runner.TogglePause, Runner.Stop)
 		end)
 
-		-- Re-apply FPS lock immediately on window focus changes (PC only; skipped on mobile)
+		-- Re-apply FPS lock immediately on window focus changes (PC/Android; skipped on iOS)
 		if canUseFpsCap() then
 			local function reapplyFpsCap()
 				if not active or not Config.Performance.enabled or not canUseFpsCap() then
