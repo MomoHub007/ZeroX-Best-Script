@@ -25,6 +25,18 @@
 	local okCoreSvc, CoreGuiSvc = pcall(game.GetService, game, "CoreGui")
 	local CoreGui: Instance? = okCoreSvc and CoreGuiSvc or nil
 
+	local isMobileClient = false
+	do
+		local okPlat, plat = pcall(function()
+			return UserInputService:GetPlatform()
+		end)
+		if okPlat and (plat == Enum.Platform.IOS or plat == Enum.Platform.Android) then
+			isMobileClient = true
+		elseif UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
+			isMobileClient = true
+		end
+	end
+
 	local LocalPlayer = Players.LocalPlayer
 	if not LocalPlayer then
 		local lpDeadline = os.clock() + 15
@@ -61,24 +73,27 @@
 
 	local function requireModule(mod: Instance): (boolean, any)
 		local ok, res = pcall(require, mod)
-		if ok and res ~= nil then
+		if ok then
 			return true, res
 		end
-		if setThreadIdFn then
-			local prevId = 8
-			if getThreadIdFn then
+		if setThreadIdFn and getThreadIdFn then
+			local errLower = string.lower(tostring(res))
+			if string.find(errLower, "robloxscript", 1, true)
+				or string.find(errLower, "capability", 1, true)
+				or string.find(errLower, "security", 1, true)
+				or string.find(errLower, "identity", 1, true)
+			then
 				local okId, curId = pcall(getThreadIdFn)
 				if okId and type(curId) == "number" then
-					prevId = curId
+					pcall(setThreadIdFn, 2)
+					local ok2, res2 = pcall(require, mod)
+					pcall(setThreadIdFn, curId)
+					if ok2 then
+						return true, res2
+					end
+					return false, res2
 				end
 			end
-			pcall(setThreadIdFn, 2)
-			local ok2, res2 = pcall(require, mod)
-			pcall(setThreadIdFn, prevId)
-			if ok2 and res2 ~= nil then
-				return true, res2
-			end
-			return false, res2
 		end
 		return false, res
 	end
@@ -170,6 +185,8 @@
 		},
 		GamePass = {
 			unlockAll = true,
+			-- Off by default: Defs.HasPass already unlocks client-side pass checks; hooking MarketplaceService C-closures crashes mobile executors (Delta/Codex/Arceus)
+			hookMarketplace = false,
 		},
 		Tutorial = {
 			enabled = true,
@@ -556,8 +573,9 @@
 			disableAnimations = true,
 			-- Turns on built-in AutoSkip for summon animations
 			skipSummonAnim = true,
-			-- Lock client FPS cap via setfpscap (0 or nil = disabled)
+			-- Lock client FPS cap via setfpscap on PC (0 or nil = disabled; skipped on mobile to avoid native executor crashes)
 			lockFps = 20,
+			allowMobileFpsCap = false,
 		},
 	}
 
@@ -800,8 +818,13 @@
 			end
 		end
 
-		-- Only hook C-closure UserOwnsGamePassAsync when newcclosure is also available (prevents native/VM crashes on weaker/mobile executors)
-		if type(hookfunction) == "function" and type(newcclosure) == "function" and not env._OrigUserOwnsGP then
+		-- Opt-in only on PC: hooking yielding C-closure MarketplaceService.UserOwnsGamePassAsync crashes mobile executors (Delta iOS/Android, Codex, Arceus)
+		if Config.GamePass.hookMarketplace == true
+			and not isMobileClient
+			and type(hookfunction) == "function"
+			and type(newcclosure) == "function"
+			and not env._OrigUserOwnsGP
+		then
 			pcall(function()
 				local origUserOwnsGP: any
 				local hookFn = newcclosure(function(self: any, userId: any, passId: number)
@@ -846,6 +869,10 @@
 		"Frames",
 		"Steps",
 	}
+
+	local function canUseFpsCap(): boolean
+		return type(setfpscap) == "function" and (not isMobileClient or Config.Performance.allowMobileFpsCap == true)
+	end
 
 	local function setCutLayerVisible(visible: boolean)
 		local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
@@ -922,21 +949,21 @@
 			end
 		end
 
-		-- 3. Lock FPS cap (saves CPU/GPU across multi-account farming)
+		-- 3. Lock FPS cap on PC (skipped automatically on mobile executors where setfpscap causes native crashes)
 		local targetFps = tonumber(Config.Performance.lockFps)
-		if targetFps and targetFps > 0 and type(setfpscap) == "function" then
+		if targetFps and targetFps > 0 and canUseFpsCap() then
 			pcall(setfpscap, math.floor(targetFps))
 			env._APL_FpsLocked = true
 		end
 
-		logDebug(("Applied SpeedAndNoAnim (Clock.k=%s, noAnim=%s, lockFps=%s)."):format(tostring(scale), tostring(Config.Performance.disableAnimations), tostring(targetFps or "off")))
+		logDebug(("Applied SpeedAndNoAnim (Clock.k=%s, noAnim=%s, lockFps=%s)."):format(tostring(scale), tostring(Config.Performance.disableAnimations), tostring(canUseFpsCap() and (targetFps or "off") or "mobile-skip")))
 	end
 
 	function SpeedAndNoAnim.Restore()
 		env._APL_SpeedScale = nil
 		env._APL_NoAnimActive = false
 		setCutLayerVisible(true)
-		if env._APL_FpsLocked and type(setfpscap) == "function" then
+		if env._APL_FpsLocked and canUseFpsCap() then
 			pcall(setfpscap, 60)
 			env._APL_FpsLocked = false
 		end
@@ -4428,9 +4455,9 @@
 				end
 			end
 		end
-		if Config.Performance.enabled then
+		if Config.Performance.enabled and canUseFpsCap() then
 			local targetFps = tonumber(Config.Performance.lockFps)
-			if targetFps and targetFps > 0 and type(setfpscap) == "function" and (now - (appliedSettingAt.lockFps or 0) >= 2) then
+			if targetFps and targetFps > 0 and (now - (appliedSettingAt.lockFps or 0) >= 2) then
 				appliedSettingAt.lockFps = now
 				pcall(setfpscap, math.floor(targetFps))
 				env._APL_FpsLocked = true
@@ -5871,21 +5898,23 @@
 			HUD.Build(maid, Runner.TogglePause, Runner.Stop)
 		end)
 
-		-- Re-apply FPS lock immediately on window focus changes (prevents Roblox/Alt-Tab reverting to 60 FPS)
-		local function reapplyFpsCap()
-			if not active or not Config.Performance.enabled then
-				return
+		-- Re-apply FPS lock immediately on window focus changes (PC only; skipped on mobile)
+		if canUseFpsCap() then
+			local function reapplyFpsCap()
+				if not active or not Config.Performance.enabled or not canUseFpsCap() then
+					return
+				end
+				local targetFps = tonumber(Config.Performance.lockFps)
+				if targetFps and targetFps > 0 then
+					pcall(setfpscap, math.floor(targetFps))
+					env._APL_FpsLocked = true
+				end
 			end
-			local targetFps = tonumber(Config.Performance.lockFps)
-			if targetFps and targetFps > 0 and type(setfpscap) == "function" then
-				pcall(setfpscap, math.floor(targetFps))
-				env._APL_FpsLocked = true
-			end
+			pcall(function()
+				maid:Give(UserInputService.WindowFocused:Connect(reapplyFpsCap))
+				maid:Give(UserInputService.WindowFocusReleased:Connect(reapplyFpsCap))
+			end)
 		end
-		pcall(function()
-			maid:Give(UserInputService.WindowFocused:Connect(reapplyFpsCap))
-			maid:Give(UserInputService.WindowFocusReleased:Connect(reapplyFpsCap))
-		end)
 
 		-- Dedicated Background Rapid Auto-Roll Thread (S-Tier only, non-blocking)
 		local rollThread = task.spawn(function()
