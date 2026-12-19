@@ -1038,13 +1038,20 @@
 			-- Patch FX spawners to lightweight no-ops (save originals once for clean Restore)
 			if type(GameFX) == "table" then
 				env._OrigFX = type(env._OrigFX) == "table" and env._OrigFX or {}
+				local function noopCleanup() end
 				for _, fnKey in ipairs(FX_NOOP_KEYS) do
 					if type(GameFX[fnKey]) == "function" then
 						if not env._OrigFX[fnKey] then
 							env._OrigFX[fnKey] = GameFX[fnKey]
 						end
-						GameFX[fnKey] = function()
-							return nil
+						if fnKey == "Dim" then
+							GameFX[fnKey] = function()
+								return noopCleanup
+							end
+						else
+							GameFX[fnKey] = function()
+								return nil
+							end
 						end
 					end
 				end
