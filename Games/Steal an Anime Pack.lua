@@ -108,7 +108,7 @@ local DefaultConfig = {
 		Mode = "Hybrid",            -- "Hybrid" (farm between dungeons) or "DungeonOnly"
 		MinSpeed = 50e9,            -- Minimum Speed required before entering Dungeon (50B)
 		IntervalMinutes = 5,        -- Delay 5 minutes after finishing a dungeon before running the next one
-		Rotation = { "Valley Of The End" },
+		Rotation = { "Infinity Castle", "Valley Of The End" },
 		ExitAtFloor = 0,            -- 0 = fight until finished/defeated, >0 = exit at this floor
 		MaxRunSeconds = 240,        -- Safety time cap per dungeon run
 		AutoBestTeam = true,        -- Automatically select top 4 units
@@ -125,15 +125,10 @@ local DefaultConfig = {
 		TopCount = 4,
 		MinGrade = "Z",             -- Stop rolling Grade at Z or higher (Z, Z+, God, Infinity, Omega, Dragon, Emperor, Demon, Sigma)
 		TargetTraits = {
-			Magnet = true,
-			Venom = true,
-			Demon = true,
-			Cursed = true,
-			Evolved = true,
-			Void = true,
 			Blessed = true,
+			Lucky = true,
 		},
-		MaxRollsPerPass = 20,       -- Cap rolls per loop pass so other modules stay responsive
+		MaxRollsPerPass = 0,        -- 0 = roll continuously until target reached or out of Gems/TraitRerolls
 	},
 
 	-- Auto Buy Gamepasses & 5th Dungeon Slot with Essence (4 Dungeon passes -> 5th Unit Slot -> remaining passes)
@@ -146,6 +141,7 @@ local DefaultConfig = {
 	AutoGoldenSeal = {
 		Enabled = true,
 		MinRarity = "Divinity", -- Buys Divinity (and Above All if in stock) on Rotation or Admin Restock
+		IncludeVariants = true, -- Also buy offers with a Divinity+ variant (e.g. Ben 10 -> Alien X, Albedo -> Negative Heatblast)
 	},
 
 	-- Auto Summon Star Shards (x10 on Normal tier whenever StarShardCount >= 50, until depleted)
@@ -3160,6 +3156,39 @@ local function getTopRawPowerUnits(snap, count)
 	return top
 end
 
+local function hasPendingAutoRoll(snap)
+	local cfg = Config.AutoRoll
+	if not (cfg and cfg.Enabled) or game.PlaceId ~= 133151378618377 then
+		return false
+	end
+	if not (cfg.RollGrade or cfg.RollTrait) then
+		return false
+	end
+	local topUnits = getTopRawPowerUnits(snap, cfg.TopCount or 4)
+	if #topUnits == 0 then
+		return false
+	end
+	local gradeCfg = GameBridge.Configs.GradeConfig
+	local traitCfg = GameBridge.Configs.TraitConfig
+	local gradeDataKey = (type(gradeCfg) == "table" and type(gradeCfg.DataName) == "string") and gradeCfg.DataName or "Gems"
+	local gradeCost = (type(gradeCfg) == "table" and tonumber(gradeCfg.RollCost)) or 100
+	local traitDataKey = (type(traitCfg) == "table" and type(traitCfg.DataName) == "string") and traitCfg.DataName or "TraitRerolls"
+	local traitCost = (type(traitCfg) == "table" and tonumber(traitCfg.RollCost)) or 5
+	local gems = math.floor(tonumber(GameBridge.GetData(gradeDataKey)) or 0)
+	local rerolls = math.floor(tonumber(GameBridge.GetData(traitDataKey)) or 0)
+	local targetTraits = type(cfg.TargetTraits) == "table" and cfg.TargetTraits or {}
+
+	for _, u in ipairs(topUnits) do
+		if cfg.RollGrade and gems >= gradeCost and not hasTargetGrade(u.Grade, cfg.MinGrade) then
+			return true
+		end
+		if cfg.RollTrait and rerolls >= traitCost and not hasTargetTrait(u.Trait, targetTraits) then
+			return true
+		end
+	end
+	return false
+end
+
 local function runAutoRoll(snap, isActiveFn)
 	local cfg = Config.AutoRoll
 	if not (cfg and cfg.Enabled) then
@@ -3169,6 +3198,9 @@ local function runAutoRoll(snap, isActiveFn)
 		return false
 	end
 	if not (cfg.RollGrade or cfg.RollTrait) then
+		return false
+	end
+	if not hasPendingAutoRoll(snap) then
 		return false
 	end
 	if not canRunCooldown("AutoRoll", Config.Cooldowns.AutoRoll or 5) then
@@ -3193,53 +3225,73 @@ local function runAutoRoll(snap, isActiveFn)
 
 	local gems = math.floor(tonumber(GameBridge.GetData(gradeDataKey)) or 0)
 	local rerolls = math.floor(tonumber(GameBridge.GetData(traitDataKey)) or 0)
-	local maxRolls = math.max(1, tonumber(cfg.MaxRollsPerPass) or 20)
+	local maxRolls = tonumber(cfg.MaxRollsPerPass) or 0 -- 0 = unlimited until target or out of currency
 	local targetTraits = type(cfg.TargetTraits) == "table" and cfg.TargetTraits or {}
 
 	local rollsDone = 0
 	local didWork = false
+	local function canContinueRolling()
+		return isActiveFn() and (maxRolls <= 0 or rollsDone < maxRolls)
+	end
 
-	-- Roll sequentially across the top 4 raw-power units (1 -> 2 -> 3 -> 4)
+	Session.AutoRolling = true
+
+	-- Roll sequentially across the top 4 raw-power units (1 -> 2 -> 3 -> 4) until target reached or out of items
 	for idx, u in ipairs(topUnits) do
-		if not isActiveFn() or rollsDone >= maxRolls then
+		if not canContinueRolling() then
 			break
 		end
 
 		if cfg.RollGrade then
-			while isActiveFn() and rollsDone < maxRolls and gems >= gradeCost and not hasTargetGrade(u.Grade, cfg.MinGrade) do
+			local failStreak = 0
+			while canContinueRolling() and gems >= gradeCost and not hasTargetGrade(u.Grade, cfg.MinGrade) do
 				Session.CurrentState = "AutoRoll"
-				Session.Detail = string.format("Grade [%d/%d] %s (%s)", idx, #topUnits, u.Name, tostring(u.Grade or "None"))
+				Session.Detail = string.format("Grade [%d/%d] %s (%s | Gems:%s)", idx, #topUnits, u.Name, tostring(u.Grade or "None"), formatNum(gems))
 				local ok, res = GameBridge.Invoke("Grades", "Roll", u.Id)
 				rollsDone += 1
 				if ok and type(res) == "table" and res.Success then
+					failStreak = 0
 					u.Grade = res.Grade
-					gems = math.max(0, gems - gradeCost)
+					gems = math.floor(tonumber(GameBridge.GetData(gradeDataKey)) or math.max(0, gems - gradeCost))
 					didWork = true
+					task.wait(gradeDelay)
 				else
-					break
+					failStreak += 1
+					if failStreak >= 2 then
+						break
+					end
+					task.wait(0.35)
+					gems = math.floor(tonumber(GameBridge.GetData(gradeDataKey)) or gems)
 				end
-				task.wait(gradeDelay)
 			end
 		end
 
 		if cfg.RollTrait then
-			while isActiveFn() and rollsDone < maxRolls and rerolls >= traitCost and not hasTargetTrait(u.Trait, targetTraits) do
+			local failStreak = 0
+			while canContinueRolling() and rerolls >= traitCost and not hasTargetTrait(u.Trait, targetTraits) do
 				Session.CurrentState = "AutoRoll"
-				Session.Detail = string.format("Trait [%d/%d] %s (%s)", idx, #topUnits, u.Name, tostring(u.Trait or "None"))
+				Session.Detail = string.format("Trait [%d/%d] %s (%s | Rerolls:%d)", idx, #topUnits, u.Name, tostring(u.Trait or "None"), rerolls)
 				local ok, res = GameBridge.Invoke("Traits", "Roll", u.Id)
 				rollsDone += 1
 				if ok and type(res) == "table" and res.Success then
+					failStreak = 0
 					u.Trait = res.Trait
-					rerolls = math.max(0, rerolls - traitCost)
+					rerolls = math.floor(tonumber(GameBridge.GetData(traitDataKey)) or math.max(0, rerolls - traitCost))
 					didWork = true
+					task.wait(traitDelay)
 				else
-					break
+					failStreak += 1
+					if failStreak >= 2 then
+						break
+					end
+					task.wait(0.35)
+					rerolls = math.floor(tonumber(GameBridge.GetData(traitDataKey)) or rerolls)
 				end
-				task.wait(traitDelay)
 			end
 		end
 	end
 
+	Session.AutoRolling = false
 	return didWork
 end
 
@@ -3602,6 +3654,30 @@ local function runAutoBuyGoldenSeal(isActiveFn)
 		local rarity = (type(dsc.RotationRarity) == "function" and dsc.RotationRarity(unitName))
 			or GameBridge.GetCharacterRarity(unitName)
 		local rank = getRarityRank(rarity)
+		local isVariantMatch = false
+		local displayLabel = unitName
+		if rank < minRank and cfg.IncludeVariants ~= false and type(offer.Variants) == "table" then
+			local bestVarRank = 0
+			local bestVarName = nil
+			local bestVarRarity = nil
+			for _, v in ipairs(offer.Variants) do
+				if type(v) == "table" and type(v.Character) == "string" then
+					local vRarity = GameBridge.GetCharacterRarity(v.Character)
+					local vRank = getRarityRank(vRarity)
+					if vRank >= minRank and vRank > bestVarRank then
+						bestVarRank = vRank
+						bestVarName = v.Character
+						bestVarRarity = vRarity
+					end
+				end
+			end
+			if bestVarRank >= minRank then
+				rank = bestVarRank
+				rarity = bestVarRarity
+				isVariantMatch = true
+				displayLabel = string.format("%s (%s)", unitName, bestVarName)
+			end
+		end
 		if rank < minRank then
 			return
 		end
@@ -3612,9 +3688,10 @@ local function runAutoBuyGoldenSeal(isActiveFn)
 			return
 		end
 		table.insert(targets, {
-			Name = unitName,
+			Name = displayLabel,
 			Rarity = tostring(rarity),
 			Rank = rank,
+			IsVariant = isVariantMatch,
 			ProductId = prodId,
 			StockKey = stockKey,
 			MaxStock = cap,
@@ -3655,8 +3732,11 @@ local function runAutoBuyGoldenSeal(isActiveFn)
 		return false
 	end
 
-	-- Prioritize highest rarity first (e.g. Above All > Divinity)
+	-- Prioritize guaranteed Divinity+ before Variant offers, then highest rarity first (Above All > Divinity)
 	table.sort(targets, function(a, b)
+		if a.IsVariant ~= b.IsVariant then
+			return not a.IsVariant
+		end
 		if a.Rank ~= b.Rank then
 			return a.Rank > b.Rank
 		end
@@ -3811,7 +3891,7 @@ local function getDungeonRotation()
 		table.sort(list)
 	end
 	if #list == 0 then
-		list = { "Valley Of The End" }
+		list = { "Infinity Castle", "Valley Of The End" }
 	end
 	return list
 end
@@ -3825,6 +3905,9 @@ end
 local function shouldRunDungeon(snap)
 	local cfg = Config.AutoDungeon
 	if not (cfg and cfg.Enabled) then
+		return false
+	end
+	if Session.AutoRolling or (type(snap) == "table" and hasPendingAutoRoll(snap)) then
 		return false
 	end
 	local minSpeed = tonumber(cfg.MinSpeed) or 0
@@ -5088,8 +5171,10 @@ local function start()
 				-- 4. Upgrades & Rebirth
 				runUpgradesAndRebirth(snap)
 
-				-- 4.2 Auto Roll Grade & Trait for top 4 raw-power dungeon units
-				runAutoRoll(snap, isActive)
+				-- 4.2 Auto Roll Grade & Trait for top 4 raw-power dungeon units (runs until target or out of items)
+				if runAutoRoll(snap, isActive) then
+					snap = GameBridge.GetSnapshot()
+				end
 
 				-- 4.3 Auto Buy Gamepasses with Essence (Dungeon passes first, then remaining passes)
 				runAutoBuyEssencePasses(isActive)
