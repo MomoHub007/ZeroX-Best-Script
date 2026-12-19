@@ -3,22 +3,40 @@
 			game.Loaded:Wait()
 		until game:IsLoaded()
 	end
-	local env = (type(getgenv) == "function" and getgenv()) or _G
+	local env: { [string]: any } = _G
+	if type(getgenv) == "function" then
+		local okEnv, gEnv = pcall(getgenv)
+		if okEnv and type(gEnv) == "table" then
+			env = gEnv
+		end
+	end
 	if type(env.APL_Kaitun) == "table" and type(env.APL_Kaitun.Stop) == "function" then
 		pcall(env.APL_Kaitun.Stop)
 	end
 
 	--------------------------------------------------------------------------------
-	-- 1. Services & Game Modules (Cached Once)
+	-- 1. Services & Game Modules (Cached Once — Executor-Safe Bootstrap)
 	--------------------------------------------------------------------------------
 	local Players = game:GetService("Players")
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local MarketplaceService = game:GetService("MarketplaceService")
 	local HttpService = game:GetService("HttpService")
 	local UserInputService = game:GetService("UserInputService")
-	local CoreGui = game:GetService("CoreGui")
+	local okCoreSvc, CoreGuiSvc = pcall(game.GetService, game, "CoreGui")
+	local CoreGui: Instance? = okCoreSvc and CoreGuiSvc or nil
 
 	local LocalPlayer = Players.LocalPlayer
+	if not LocalPlayer then
+		local lpDeadline = os.clock() + 15
+		while not LocalPlayer and os.clock() < lpDeadline do
+			task.wait(0.1)
+			LocalPlayer = Players.LocalPlayer
+		end
+	end
+	if not LocalPlayer then
+		warn("[APL_Kaitun] Players.LocalPlayer unavailable — aborting.")
+		return
+	end
 
 	local SharedFolder = ReplicatedStorage:WaitForChild("Shared", 15)
 	local ClientFolder = ReplicatedStorage:WaitForChild("Client", 15)
@@ -27,21 +45,63 @@
 		return
 	end
 
-	local Net = require(SharedFolder:WaitForChild("Net"))
-	local Defs = require(SharedFolder:WaitForChild("Defs"))
-	local Balance = require(SharedFolder:WaitForChild("Balance"))
-	local Story = require(SharedFolder:WaitForChild("Story"))
-	local Meta = require(SharedFolder:WaitForChild("Meta"))
-	local Equip = require(SharedFolder:WaitForChild("Equip"))
-	local Crests = require(SharedFolder:WaitForChild("Crests"))
-	local Raid = require(SharedFolder:WaitForChild("Raid"))
-	local Pets = require(SharedFolder:WaitForChild("Pets"))
+	-- Executor-safe require: falls back to thread identity 2 if high-identity require() is blocked
+	local getThreadIdFn: (() -> number)? = nil
+	local setThreadIdFn: ((number) -> ())? = nil
+	if type(setthreadidentity) == "function" then
+		setThreadIdFn = setthreadidentity
+		getThreadIdFn = type(getthreadidentity) == "function" and getthreadidentity or nil
+	elseif type(setidentity) == "function" then
+		setThreadIdFn = setidentity
+		getThreadIdFn = type(getidentity) == "function" and getidentity or nil
+	elseif type(setthreadcontext) == "function" then
+		setThreadIdFn = setthreadcontext
+		getThreadIdFn = type(getthreadcontext) == "function" and getthreadcontext or nil
+	end
+
+	local function requireModule(mod: Instance): (boolean, any)
+		local ok, res = pcall(require, mod)
+		if ok and res ~= nil then
+			return true, res
+		end
+		if setThreadIdFn then
+			local prevId = 8
+			if getThreadIdFn then
+				local okId, curId = pcall(getThreadIdFn)
+				if okId and type(curId) == "number" then
+					prevId = curId
+				end
+			end
+			pcall(setThreadIdFn, 2)
+			local ok2, res2 = pcall(require, mod)
+			pcall(setThreadIdFn, prevId)
+			if ok2 and res2 ~= nil then
+				return true, res2
+			end
+			return false, res2
+		end
+		return false, res
+	end
+
+	local function requireChild(folder: Instance, name: string, waitSec: number?, required: boolean?): any
+		local child = folder:FindFirstChild(name) or folder:WaitForChild(name, waitSec or 10)
+		if not child then
+			warn(("[APL_Kaitun] Missing module %s.%s"):format(folder.Name, name))
+			return required and nil or {}
+		end
+		local ok, mod = requireModule(child)
+		if ok then
+			return mod
+		end
+		warn(("[APL_Kaitun] require(%s.%s) failed: %s"):format(folder.Name, name, tostring(mod)))
+		return required and nil or {}
+	end
 
 	local function safeRequireAny(folder: Instance, names: { string }, waitSec: number?): any
 		for _, n in ipairs(names) do
 			local child = folder:FindFirstChild(n)
 			if child then
-				local ok, mod = pcall(require, child)
+				local ok, mod = requireModule(child)
 				if ok then
 					return mod
 				end
@@ -50,7 +110,7 @@
 		if waitSec and waitSec > 0 and #names > 0 then
 			local child = folder:WaitForChild(names[1], waitSec)
 			if child then
-				local ok, mod = pcall(require, child)
+				local ok, mod = requireModule(child)
 				if ok then
 					return mod
 				end
@@ -59,9 +119,23 @@
 		return nil
 	end
 
-	local GameUI = require(ClientFolder:WaitForChild("UI"))
-	local BannerUI = require(ClientFolder:WaitForChild("BannerUI"))
-	local TutorialUI = require(ClientFolder:WaitForChild("TutorialUI"))
+	local Net = requireChild(SharedFolder, "Net", 10, true)
+	local Defs = requireChild(SharedFolder, "Defs", 10, true)
+	local Balance = requireChild(SharedFolder, "Balance", 10, true)
+	local Story = requireChild(SharedFolder, "Story", 10, true)
+	local Meta = requireChild(SharedFolder, "Meta", 10, true)
+	local Equip = requireChild(SharedFolder, "Equip", 10, true)
+	local Crests = requireChild(SharedFolder, "Crests", 10, true)
+	local Raid = requireChild(SharedFolder, "Raid", 10, true)
+	local Pets = requireChild(SharedFolder, "Pets", 10, true)
+	local GameUI = requireChild(ClientFolder, "UI", 10, true)
+	if not (Net and Defs and Balance and Story and Meta and Equip and Crests and Raid and Pets and GameUI) then
+		warn("[APL_Kaitun] Core game module require() failed on this executor — check F9 console errors above.")
+		return
+	end
+
+	local BannerUI = requireChild(ClientFolder, "BannerUI", 5, false)
+	local TutorialUI = requireChild(ClientFolder, "TutorialUI", 5, false)
 	local BossRush = safeRequireAny(SharedFolder, { "BossRush" }, 2)
 	local ServerClock = safeRequireAny(SharedFolder, { "ServerClock" }, 2)
 	local Ramen = safeRequireAny(SharedFolder, { "Ramen" }, 2)
@@ -286,6 +360,12 @@
 			autoLimitBreak = true,
 			autoLockAtMax = true,
 			autoSalvage = true,
+			-- Auto-Reforge equipped gear on Active Team only: Mythic+ (r >= 5) -> Grade S first, then Legendary (r == 4) -> Grade A+
+			autoReforgeEquipped = true,
+			reforgeMythicTargetGrade = "S",
+			reforgeLegendTargetGrade = "A",
+			minReserveOre = 0,
+			maxReforgesPerTick = 5,
 			-- Sync in-game Auto-Sell so Legendary & Mythic keep ALL roll tiers (S, A, B, C, D) for Limit Break fodder
 			syncGameAutoKeep = true,
 			-- Legendary+ (r >= 4: Legendary, Mythic, Limited, Secret, Divine): keep ALL types up to 3x +10 per type, salvage only excess after 3x +10
@@ -720,17 +800,24 @@
 			end
 		end
 
-		if type(hookfunction) == "function" and not env._OrigUserOwnsGP then
+		-- Only hook C-closure UserOwnsGamePassAsync when newcclosure is also available (prevents native/VM crashes on weaker/mobile executors)
+		if type(hookfunction) == "function" and type(newcclosure) == "function" and not env._OrigUserOwnsGP then
 			pcall(function()
 				local origUserOwnsGP: any
-				origUserOwnsGP = hookfunction(MarketplaceService.UserOwnsGamePassAsync, function(self: any, userId: any, passId: number)
+				local hookFn = newcclosure(function(self: any, userId: any, passId: number)
 					local key = idToKey[passId]
 					if Config.GamePass.unlockAll and key and env._UnlockedPasses[key] then
 						return true
 					end
-					return origUserOwnsGP(self, userId, passId)
+					if type(origUserOwnsGP) == "function" then
+						return origUserOwnsGP(self, userId, passId)
+					end
+					return false
 				end)
-				env._OrigUserOwnsGP = origUserOwnsGP
+				origUserOwnsGP = hookfunction(MarketplaceService.UserOwnsGamePassAsync, hookFn)
+				if type(origUserOwnsGP) == "function" then
+					env._OrigUserOwnsGP = origUserOwnsGP
+				end
 			end)
 		end
 
@@ -796,27 +883,25 @@
 			env._APL_NoAnimActive = true
 			setCutLayerVisible(false)
 
-			-- Hook Moves & ItemFX once (checked dynamically via env._APL_NoAnimActive)
-			if type(hookfunction) == "function" then
-				env._OrigNoAnim = type(env._OrigNoAnim) == "table" and env._OrigNoAnim or {}
-				local targets: { { key: string, tbl: any, fnName: string } } = {
-					{ key = "Moves.Attack", tbl = GameMoves, fnName = "Attack" },
-					{ key = "Moves.Special", tbl = GameMoves, fnName = "Special" },
-					{ key = "Moves.Transform", tbl = GameMoves, fnName = "Transform" },
-					{ key = "ItemFX.Event", tbl = GameItemFX, fnName = "Event" },
-				}
-				for _, t in ipairs(targets) do
-					if not env._OrigNoAnim[t.key] and type(t.tbl) == "table" and type(t.tbl[t.fnName]) == "function" then
-						pcall(function()
-							local origFn: any
-							origFn = hookfunction(t.tbl[t.fnName], function(...)
-								if env._APL_NoAnimActive then
-									return
-								end
-								return origFn(...)
-							end)
-							env._OrigNoAnim[t.key] = origFn
-						end)
+			-- Patch Moves & ItemFX via safe table-field wrappers (avoids unstable hookfunction on weaker/mobile executors)
+			env._OrigNoAnim = type(env._OrigNoAnim) == "table" and env._OrigNoAnim or {}
+			local targets: { { key: string, tbl: any, fnName: string } } = {
+				{ key = "Moves.Attack", tbl = GameMoves, fnName = "Attack" },
+				{ key = "Moves.Special", tbl = GameMoves, fnName = "Special" },
+				{ key = "Moves.Transform", tbl = GameMoves, fnName = "Transform" },
+				{ key = "ItemFX.Event", tbl = GameItemFX, fnName = "Event" },
+			}
+			for _, t in ipairs(targets) do
+				if type(t.tbl) == "table" and type(t.tbl[t.fnName]) == "function" then
+					if not env._OrigNoAnim[t.key] then
+						env._OrigNoAnim[t.key] = t.tbl[t.fnName]
+					end
+					local origFn = env._OrigNoAnim[t.key]
+					t.tbl[t.fnName] = function(...)
+						if env._APL_NoAnimActive then
+							return
+						end
+						return origFn(...)
 					end
 				end
 			end
@@ -859,6 +944,23 @@
 		if type(GameClock) == "table" and type(env._OrigClockSet) == "function" then
 			GameClock.set = env._OrigClockSet
 			pcall(GameClock.set, GameClock.speed or Defs.DesignSpeed)
+		end
+
+		if type(env._OrigNoAnim) == "table" then
+			if type(GameMoves) == "table" then
+				if type(env._OrigNoAnim["Moves.Attack"]) == "function" then
+					GameMoves.Attack = env._OrigNoAnim["Moves.Attack"]
+				end
+				if type(env._OrigNoAnim["Moves.Special"]) == "function" then
+					GameMoves.Special = env._OrigNoAnim["Moves.Special"]
+				end
+				if type(env._OrigNoAnim["Moves.Transform"]) == "function" then
+					GameMoves.Transform = env._OrigNoAnim["Moves.Transform"]
+				end
+			end
+			if type(GameItemFX) == "table" and type(env._OrigNoAnim["ItemFX.Event"]) == "function" then
+				GameItemFX.Event = env._OrigNoAnim["ItemFX.Event"]
+			end
 		end
 
 		if type(GameFX) == "table" and type(env._OrigFX) == "table" then
@@ -1094,9 +1196,11 @@
 	}
 
 	function GameState.GetData(): { [string]: any }?
-		local ok, d = pcall(GameUI.Data)
-		if ok and type(d) == "table" then
-			return d
+		if type(GameUI) == "table" and type(GameUI.Data) == "function" then
+			local ok, d = pcall(GameUI.Data)
+			if ok and type(d) == "table" then
+				return d
+			end
 		end
 		return nil
 	end
@@ -2440,6 +2544,142 @@
 			end
 		end
 
+		-- 6. Auto-Reforge (Active Team equipped gear ONLY: Mythic+ r >= 5 -> Grade S first, then Legendary r == 4 -> Grade A+)
+		if Config.Gear.autoReforgeEquipped ~= false then
+			-- 6A. Resolve any stuck smithPending roll automatically (take if higher Quality, else keep)
+			if type(data.smithPending) == "table" and type(data.smithPending.id) == "string" then
+				local pend = data.smithPending
+				local pendId = pend.id
+				if now >= (GameState.cooldowns.gear[pendId] or 0) then
+					local verb = "keep"
+					local pObj = gearBag[pendId]
+					if type(pObj) == "table" and type(pend.s) == "table" and type(Equip.Quality) == "function" then
+						local newPiece = { t = pObj.t, r = pObj.r, l = pObj.l, s = pend.s }
+						local okOld, oldQ = pcall(Equip.Quality, pObj)
+						local okNew, newQ = pcall(Equip.Quality, newPiece)
+						if okOld and okNew and type(oldQ) == "number" and type(newQ) == "number" and newQ > oldQ + 1e-9 then
+							verb = "take"
+						end
+					end
+					return {
+						kind = "smith_resolve",
+						verb = verb,
+						gearId = pendId,
+					}
+				end
+			end
+
+			local GEAR_GRADE_RANK: { [string]: number } = { D = 1, C = 2, B = 3, A = 4, S = 5, X = 6 }
+			local function gearReachedGrade(gObj: { [string]: any }, targetId: string): (boolean, string)
+				local curId = "D"
+				local curGradeObj: any = nil
+				if type(Equip.Grade) == "function" then
+					local okG, gr = pcall(Equip.Grade, gObj)
+					if okG and type(gr) == "table" and type(gr.id) == "string" then
+						curGradeObj = gr
+						curId = gr.id
+					end
+				end
+				if curGradeObj and type(Equip.GradeReached) == "function" and type(Equip.GradeById) == "function" then
+					local okT, targetObj = pcall(Equip.GradeById, targetId)
+					if okT and targetObj then
+						local okR, reached = pcall(Equip.GradeReached, curGradeObj, targetObj)
+						if okR and type(reached) == "boolean" then
+							return reached, curId
+						end
+					end
+				end
+				return (GEAR_GRADE_RANK[curId] or 1) >= (GEAR_GRADE_RANK[targetId] or 5), curId
+			end
+
+			local function getReforgeOreCost(gObj: { [string]: any }): number
+				if type(Meta.ReforgeCostOf) == "function" then
+					local okC, c = pcall(Meta.ReforgeCostOf, gObj)
+					if okC and type(c) == "table" and type(c.ore) == "number" then
+						return c.ore
+					end
+				end
+				local rar = tonumber(gObj.r) or 1
+				if type(Meta.ReforgeOre) == "table" and type(Meta.ReforgeOre[rar]) == "number" then
+					return Meta.ReforgeOre[rar]
+				end
+				return 0
+			end
+
+			local ore = tonumber(data.ore) or 0
+			local reserveOre = math.max(0, tonumber(Config.Gear.minReserveOre) or 0)
+			local mythicTarget = tostring(Config.Gear.reforgeMythicTargetGrade or "S")
+			local legendTarget = tostring(Config.Gear.reforgeLegendTargetGrade or "A")
+
+			local anyMythicPending = false
+			local bestMythic: { [string]: any }? = nil
+			local bestLegend: { [string]: any }? = nil
+
+			for _, charKey in ipairs(team) do
+				local charSlots = type(equipMap[charKey]) == "table" and equipMap[charKey] or {}
+				for slotIdx = 1, gearSlots do
+					local gid = charSlots[slotIdx]
+					local gObj = type(gid) == "string" and gearBag[gid] or nil
+					if gObj and now >= (GameState.cooldowns.gear[gid] or 0) then
+						local rar = tonumber(gObj.r) or 0
+						if rar >= 5 then
+							local reached, curGrade = gearReachedGrade(gObj, mythicTarget)
+							if not reached then
+								anyMythicPending = true
+								local costOre = getReforgeOreCost(gObj)
+								if costOre > 0 and (ore - reserveOre) >= costOre then
+									local q = gearQuality(gObj)
+									if not bestMythic
+										or rar > bestMythic.rarity
+										or (rar == bestMythic.rarity and q < bestMythic.quality)
+									then
+										bestMythic = {
+											kind = "autoreforge",
+											gearId = gid,
+											charKey = charKey,
+											rarity = rar,
+											curGrade = curGrade,
+											targetTier = mythicTarget,
+											costOre = costOre,
+											quality = q,
+										}
+									end
+								end
+							end
+						elseif rar == 4 then
+							local reached, curGrade = gearReachedGrade(gObj, legendTarget)
+							if not reached then
+								local costOre = getReforgeOreCost(gObj)
+								if costOre > 0 and (ore - reserveOre) >= costOre then
+									local q = gearQuality(gObj)
+									if not bestLegend or q < bestLegend.quality then
+										bestLegend = {
+											kind = "autoreforge",
+											gearId = gid,
+											charKey = charKey,
+											rarity = rar,
+											curGrade = curGrade,
+											targetTier = legendTarget,
+											costOre = costOre,
+											quality = q,
+										}
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+
+			if bestMythic then
+				return bestMythic
+			end
+			-- Only reforge Legendary once ALL Mythic+ pieces on the Active Team have reached Grade S
+			if not anyMythicPending and bestLegend then
+				return bestLegend
+			end
+		end
+
 		return nil
 	end
 
@@ -3000,20 +3240,31 @@
 		return lbl
 	end
 
-	local function getGuiParent(): Instance
+	local function mountGui(gui: ScreenGui): boolean
+		local candidates: { Instance } = {}
 		if type(gethui) == "function" then
 			local ok, hui = pcall(gethui)
-			if ok and hui then
-				return hui
+			if ok and typeof(hui) == "Instance" then
+				table.insert(candidates, hui)
 			end
 		end
-		local okCore = pcall(function()
-			return CoreGui.Name
-		end)
-		if okCore then
-			return CoreGui
+		if CoreGui then
+			table.insert(candidates, CoreGui)
 		end
-		return LocalPlayer:WaitForChild("PlayerGui")
+		local pg = LocalPlayer and (LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10))
+		if pg then
+			table.insert(candidates, pg)
+		end
+		for _, parent in ipairs(candidates) do
+			local ok = pcall(function()
+				gui.Parent = parent
+			end)
+			if ok and gui.Parent == parent then
+				return true
+			end
+		end
+		warn("[APL_Kaitun] Could not mount HUD to gethui, CoreGui, or PlayerGui.")
+		return false
 	end
 
 	local function stylePanel(frame: Frame, bg: Color3, border: Color3, radius: number, thickness: number): UIStroke
@@ -3822,7 +4073,7 @@
 		statusSub.Parent = statusCard
 		HUD.labels.statusSub = statusSub
 
-		gui.Parent = getGuiParent()
+		mountGui(gui)
 		HUD.gui = gui
 		maid:Give(gui)
 	end
@@ -4798,14 +5049,20 @@
 		return false
 	end
 
+	local warnedNilData = false
 	local function step(myRun: number)
 		local data = GameState.GetData()
 		if not data then
 			GameState.status.state = "Waiting"
 			GameState.status.action = "Waiting for UI.Data()..."
+			if not warnedNilData and (os.clock() - GameState.startedAt) >= 8 then
+				warnedNilData = true
+				warn("[APL_Kaitun] GameUI.Data() has been nil for 8s — this executor's require() may not share the game's live ModuleScript cache.")
+			end
 			HUD.Refresh(nil, paused)
 			return
 		end
+		warnedNilData = false
 
 		-- Priority 0 Check: Boss Rush (Tailed Beast Rush) preempts Raid/Story as soon as cooldown is 0
 		-- Keep wantBossRush latched during BossRushPrep so temporary power dip during SetTeam -> Gear equip never causes team ping-pong
@@ -5277,6 +5534,46 @@
 						GameState.cooldowns.gear[sid] = cd
 					end
 				end
+			elseif gearAct.kind == "smith_resolve" then
+				GameState.status.action = ("Reforge pending -> %s (%s)"):format(tostring(gearAct.verb), tostring(gearAct.gearId))
+				HUD.Refresh(data, paused)
+				local ok, res = GameBridge.Invoke("Gear", gearAct.verb)
+				if ok and type(res) == "table" and res.ok then
+					data.smithPending = nil
+					gearSucceeded = true
+				end
+			elseif gearAct.kind == "autoreforge" then
+				local maxRolls = math.max(1, tonumber(Config.Gear.maxReforgesPerTick) or 5)
+				for rollIdx = 1, maxRolls do
+					if not active or paused then
+						break
+					end
+					GameState.status.action = ("Reforge %s (%s -> %s) [%d/%d]"):format(
+						tostring(gearAct.gearId),
+						tostring(gearAct.curGrade or "?"),
+						tostring(gearAct.targetTier or "S"),
+						rollIdx,
+						maxRolls
+					)
+					HUD.Refresh(data, paused)
+					local ok, res = GameBridge.Invoke("Gear", "autoreforge", { gearAct.gearId, gearAct.targetTier })
+					if not (ok and type(res) == "table" and res.ok) then
+						break
+					end
+					gearSucceeded = true
+					local extra = type(res.extra) == "table" and res.extra or nil
+					if extra then
+						if type(extra.grade) == "string" then
+							gearAct.curGrade = extra.grade
+						end
+						if extra.hit == true or extra.out == "ore" then
+							break
+						end
+					end
+					if rollIdx < maxRolls then
+						task.wait(0.26)
+					end
+				end
 			end
 			if gearSucceeded then
 				return
@@ -5555,11 +5852,24 @@
 		GameState.startedAt = os.clock()
 		local myRun = runId
 
-		GamePassUnlocker.Apply()
-		SpeedAndNoAnim.Apply()
-		RewardCloser.Attach(maid)
-		GameState.AttachListeners(maid)
-		HUD.Build(maid, Runner.TogglePause, Runner.Stop)
+		local function safeInit(label: string, fn: () -> ())
+			local ok, err = pcall(fn)
+			if not ok then
+				warn(("[APL_Kaitun] %s failed: %s"):format(label, tostring(err)))
+			end
+		end
+
+		safeInit("GamePassUnlocker.Apply", GamePassUnlocker.Apply)
+		safeInit("SpeedAndNoAnim.Apply", SpeedAndNoAnim.Apply)
+		safeInit("RewardCloser.Attach", function()
+			RewardCloser.Attach(maid)
+		end)
+		safeInit("GameState.AttachListeners", function()
+			GameState.AttachListeners(maid)
+		end)
+		safeInit("HUD.Build", function()
+			HUD.Build(maid, Runner.TogglePause, Runner.Stop)
+		end)
 
 		-- Re-apply FPS lock immediately on window focus changes (prevents Roblox/Alt-Tab reverting to 60 FPS)
 		local function reapplyFpsCap()
@@ -5572,8 +5882,10 @@
 				env._APL_FpsLocked = true
 			end
 		end
-		maid:Give(UserInputService.WindowFocused:Connect(reapplyFpsCap))
-		maid:Give(UserInputService.WindowFocusReleased:Connect(reapplyFpsCap))
+		pcall(function()
+			maid:Give(UserInputService.WindowFocused:Connect(reapplyFpsCap))
+			maid:Give(UserInputService.WindowFocusReleased:Connect(reapplyFpsCap))
+		end)
 
 		-- Dedicated Background Rapid Auto-Roll Thread (S-Tier only, non-blocking)
 		local rollThread = task.spawn(function()
@@ -5613,11 +5925,17 @@
 		end)
 		maid:Give(rollThread)
 
+		local errHandler = (type(debug) == "table" and type(debug.traceback) == "function")
+			and debug.traceback
+			or function(e: any)
+				return tostring(e)
+			end
+
 		local thread = task.spawn(function()
 			while active and runId == myRun do
 				local ok, err = xpcall(function()
 					step(myRun)
-				end, debug.traceback)
+				end, errHandler)
 				if ok then
 					consecutiveFailures = 0
 				else
