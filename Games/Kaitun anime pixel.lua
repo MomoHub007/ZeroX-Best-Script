@@ -50,6 +50,63 @@
 			end
 		end
 	end
+	print(("[APL_Kaitun] iOS=%s"):format(tostring(isIOSClient)))
+
+	local BOOT_FILE = "APL_Kaitun_Boot.json"
+	local NEVER_DISABLE = { MainLoop = true, READY = true, loadConfig = true }
+	local bootState: { stage: string, disabled: { [string]: boolean } } = { stage = "", disabled = {} }
+	local prevCrashStage: string? = nil
+	if isIOSClient and type(isfile) == "function" and type(readfile) == "function" then
+		local okE, ex = pcall(isfile, BOOT_FILE)
+		if okE and ex then
+			local okR, raw = pcall(readfile, BOOT_FILE)
+			if okR and type(raw) == "string" and #raw > 0 then
+				local okD, parsed = pcall(HttpService.JSONDecode, HttpService, raw)
+				if okD and type(parsed) == "table" then
+					if type(parsed.disabled) == "table" then
+						for k, v in pairs(parsed.disabled) do
+							if type(k) == "string" and v == true then
+								bootState.disabled[k] = true
+							end
+						end
+					end
+					if type(parsed.stage) == "string" and parsed.stage ~= "" and parsed.stage ~= "READY" then
+						prevCrashStage = parsed.stage
+						if not NEVER_DISABLE[parsed.stage] and not string.find(parsed.stage, "^core:") then
+							bootState.disabled[parsed.stage] = true
+						end
+					end
+				end
+			end
+		end
+	end
+	local resetFlag = false
+	pcall(function()
+		resetFlag = (getgenv and getgenv().APL_ResetBoot == true) or false
+	end)
+	if resetFlag then
+		bootState.disabled = {}
+		prevCrashStage = nil
+	end
+	local function bootMark(stage: string)
+		if not isIOSClient then
+			return
+		end
+		bootState.stage = stage
+		if type(writefile) == "function" then
+			local okEnc, raw = pcall(HttpService.JSONEncode, HttpService, bootState)
+			if okEnc and type(raw) == "string" then
+				pcall(writefile, BOOT_FILE, raw)
+			end
+		end
+	end
+	local function bootStageDisabled(stage: string): boolean
+		return isIOSClient and bootState.disabled[stage] == true
+	end
+	if prevCrashStage then
+		warn(("[APL_Kaitun] iOS: previous run crashed during stage '%s'. It is skipped from now on (set getgenv().APL_ResetBoot = true to clear)."):format(prevCrashStage))
+	end
+	local iosLite = isIOSClient and (prevCrashStage == "MainLoop" or prevCrashStage == "RollThread")
 
 	local LocalPlayer = Players.LocalPlayer
 	if not LocalPlayer then
@@ -90,7 +147,7 @@
 		if ok then
 			return true, res
 		end
-		if setThreadIdFn and getThreadIdFn then
+		if not isIOSClient and setThreadIdFn and getThreadIdFn then
 			local errLower = string.lower(tostring(res))
 			if string.find(errLower, "robloxscript", 1, true)
 				or string.find(errLower, "capability", 1, true)
@@ -118,6 +175,12 @@
 			warn(("[APL_Kaitun] Missing module %s.%s"):format(folder.Name, name))
 			return required and nil or {}
 		end
+		local stage = (required and "core:" or "opt:") .. folder.Name .. "." .. name
+		if not required and bootStageDisabled(stage) then
+			warn(("[APL_Kaitun] iOS: skipping %s (crashed previously)"):format(stage))
+			return {}
+		end
+		bootMark(stage)
 		local ok, mod = requireModule(child)
 		if ok then
 			return mod
@@ -130,18 +193,30 @@
 		for _, n in ipairs(names) do
 			local child = folder:FindFirstChild(n)
 			if child then
-				local ok, mod = requireModule(child)
-				if ok then
-					return mod
+				local stage = "opt:" .. folder.Name .. "." .. child.Name
+				if not bootStageDisabled(stage) then
+					bootMark(stage)
+					local ok, mod = requireModule(child)
+					if ok then
+						return mod
+					end
+				else
+					warn(("[APL_Kaitun] iOS: skipping %s (crashed previously)"):format(stage))
 				end
 			end
 		end
 		if waitSec and waitSec > 0 and #names > 0 then
 			local child = folder:WaitForChild(names[1], waitSec)
 			if child then
-				local ok, mod = requireModule(child)
-				if ok then
-					return mod
+				local stage = "opt:" .. folder.Name .. "." .. child.Name
+				if not bootStageDisabled(stage) then
+					bootMark(stage)
+					local ok, mod = requireModule(child)
+					if ok then
+						return mod
+					end
+				else
+					warn(("[APL_Kaitun] iOS: skipping %s (crashed previously)"):format(stage))
 				end
 			end
 		end
@@ -577,6 +652,8 @@
 		HUD = {
 			enabled = true,
 			blackout = false,
+			-- Hides sprites/backdrop to save memory; turned on automatically on iOS
+			lite = false,
 			updateInterval = 0.5,
 		},
 		Performance = {
@@ -662,7 +739,18 @@
 		end
 	end
 
+	bootMark("loadConfig")
 	loadConfig()
+	if isIOSClient then
+		Config.IOS = type(Config.IOS) == "table" and Config.IOS or {}
+		if Config.IOS.hudLite ~= false then
+			Config.HUD.lite = true
+		end
+		if iosLite then
+			Config.Performance.enabled = false
+			Config.HUD.lite = true
+		end
+	end
 
 	--------------------------------------------------------------------------------
 	-- 3. Logger & Maid
@@ -3144,6 +3232,11 @@
 		if not img then
 			return
 		end
+		if Config.HUD.lite then
+			img.Image = ""
+			img.Visible = false
+			return
+		end
 		local tag = (charKey or "") .. ":" .. (isEvo and "1" or "0")
 		if HUD.lastImg[cacheKey] == tag then
 			return
@@ -3186,6 +3279,11 @@
 
 	local function applyPetSprite(img: ImageLabel?, cacheKey: string, petObj: { [string]: any }?)
 		if not img then
+			return
+		end
+		if Config.HUD.lite then
+			img.Image = ""
+			img.Visible = false
 			return
 		end
 		local pKey = (type(petObj) == "table" and type(petObj.k) == "string") and petObj.k or ""
@@ -3240,6 +3338,21 @@
 	end
 
 	local function makeGameIcon(iconName: string, parent: Instance, sizePx: number, pos: UDim2, zIndex: number, fallbackText: string, fallbackColor: Color3)
+		if Config.HUD.lite then
+			local lbl = Instance.new("TextLabel")
+			lbl.Name = "IconLite_" .. iconName
+			lbl.BackgroundTransparency = 1
+			lbl.Size = UDim2.fromOffset(sizePx, sizePx)
+			lbl.Position = pos
+			lbl.AnchorPoint = Vector2.new(0, 0.5)
+			lbl.Font = Enum.Font.GothamBlack
+			lbl.TextSize = math.max(10, math.floor(sizePx * 0.5))
+			lbl.TextColor3 = fallbackColor
+			lbl.Text = fallbackText
+			lbl.ZIndex = zIndex
+			lbl.Parent = parent
+			return lbl
+		end
 		-- Try standalone asset first (e.g. crest_token, begg_0)
 		if GameAssets and type(GameAssets.Id) == "function" then
 			local okId, assetId = pcall(GameAssets.Id, iconName)
@@ -3354,7 +3467,7 @@
 		rootGrad.Parent = root
 
 		-- Subtle pixel-art map backdrop from game assets
-		if GameAssets and type(GameAssets.Id) == "function" then
+		if not Config.HUD.lite and GameAssets and type(GameAssets.Id) == "function" then
 			local okBg, bgId = pcall(GameAssets.Id, "map_void")
 			if okBg and type(bgId) == "string" and bgId ~= "" then
 				local bgImg = Instance.new("ImageLabel")
@@ -5900,15 +6013,24 @@
 			end
 		end
 
-		safeInit("GamePassUnlocker.Apply", GamePassUnlocker.Apply)
-		safeInit("SpeedAndNoAnim.Apply", SpeedAndNoAnim.Apply)
-		safeInit("RewardCloser.Attach", function()
+		local function runStage(label: string, fn: () -> ())
+			if bootStageDisabled(label) then
+				warn(("[APL_Kaitun] iOS: skipping stage %s (crashed previously)"):format(label))
+				return
+			end
+			bootMark(label)
+			safeInit(label, fn)
+		end
+
+		runStage("GamePassUnlocker.Apply", GamePassUnlocker.Apply)
+		runStage("SpeedAndNoAnim.Apply", SpeedAndNoAnim.Apply)
+		runStage("RewardCloser.Attach", function()
 			RewardCloser.Attach(maid)
 		end)
-		safeInit("GameState.AttachListeners", function()
+		runStage("GameState.AttachListeners", function()
 			GameState.AttachListeners(maid)
 		end)
-		safeInit("HUD.Build", function()
+		runStage("HUD.Build", function()
 			HUD.Build(maid, Runner.TogglePause, Runner.Stop)
 		end)
 
@@ -5931,6 +6053,7 @@
 		end
 
 		-- Dedicated Background Rapid Auto-Roll Thread (S-Tier only, non-blocking)
+		bootMark("RollThread")
 		local rollThread = task.spawn(function()
 			local rfRoll = getFunc("Roll")
 			while active and runId == myRun do
@@ -5974,6 +6097,9 @@
 				return tostring(e)
 			end
 
+		bootMark("MainLoop")
+		local okSteps = 0
+		local readyMarked = false
 		local thread = task.spawn(function()
 			while active and runId == myRun do
 				local ok, err = xpcall(function()
@@ -5981,6 +6107,11 @@
 				end, errHandler)
 				if ok then
 					consecutiveFailures = 0
+					okSteps += 1
+					if not readyMarked and okSteps >= 10 and (os.clock() - GameState.startedAt) >= 30 then
+						readyMarked = true
+						bootMark("READY")
+					end
 				else
 					consecutiveFailures += 1
 					logWarn(("Step error (%d/%d): %s"):format(consecutiveFailures, Config.Runtime.maxConsecutiveFailures, tostring(err)))
