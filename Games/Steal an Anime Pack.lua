@@ -140,8 +140,10 @@ local DefaultConfig = {
 	-- Auto Buy Divinity+ Rotation / Admin Restock units with Golden Seal when in stock
 	AutoGoldenSeal = {
 		Enabled = true,
-		MinRarity = "Divinity", -- Buys Divinity (and Above All if in stock) on Rotation or Admin Restock
-		IncludeVariants = true, -- Also buy offers with a Divinity+ variant (e.g. Ben 10 -> Alien X, Albedo -> Negative Heatblast)
+		MinRarity = "Divinity",       -- Buys Divinity (and Above All if in stock) on Rotation or Admin Restock
+		IncludeVariants = true,       -- Also buy offers with a Divinity+ variant (e.g. Ben 10 -> Alien X, Albedo -> Negative Heatblast)
+		BuyPassesAboveReserve = true, -- When GoldenSealCount > ReserveForUnits, spend excess seals on Gamepasses / 5th Slot
+		ReserveForUnits = 2,          -- Always keep at least 2 Golden Seals reserved for Divinity+ units
 	},
 
 	-- Auto Summon Star Shards (x10 on Normal tier whenever StarShardCount >= 50, until depleted)
@@ -3603,8 +3605,103 @@ local function runAutoSummon(isActiveFn)
 	return didWork
 end
 
--- 8.747 Auto Buy Divinity+ Units with Golden Seal on Rotation / Admin Restock
+-- 8.747 Auto Buy Divinity+ Units & Excess-Seal Gamepasses with Golden Seal
 local _sealDoneKeys = {}
+local _sealBlockedPassIds = {}
+
+local function buyExcessSealPasses(seals, reserve, isActiveFn)
+	if seals <= reserve then
+		return false, seals
+	end
+	local dsc = GameBridge.Configs.DungeonShopConfig
+	local rsc = GameBridge.Configs.RobuxShopConfig
+	local towerCfg = GameBridge.Configs.TowerConfig
+	local robuxPerEssence = (type(dsc) == "table" and type(dsc.Essence) == "table" and tonumber(dsc.Essence.Robux)) or 40
+	local passKeys = (type(dsc) == "table" and type(dsc.Passes) == "table" and #dsc.Passes > 0) and dsc.Passes or {
+		"DungeonDamage2", "DungeonFast", "DungeonGems2", "DungeonLuck2",
+		"Roll2", "VIP", "Luck2", "Cash2", "Growth2", "Mutation2", "Luck4", "TraitsLuck2", "GradesLuck2",
+	}
+
+	local inv = GameBridge.GetData("Inventory")
+	local dungeonMissing = {}
+	local otherMissing = {}
+
+	for _, key in ipairs(passKeys) do
+		local liveInfo = (type(rsc) == "table" and type(rsc.Passes) == "table") and rsc.Passes[key] or nil
+		local fbInfo = FALLBACK_PASS_CATALOG[key]
+		local info = liveInfo or fbInfo
+		if type(info) == "table" then
+			local prodId = tonumber(info.ProductId) or (fbInfo and fbInfo.ProductId) or 0
+			local isDungeon = (liveInfo and liveInfo.Dungeon == true) or (fbInfo and fbInfo.Dungeon == true) or false
+			if prodId > 0 and not _sealBlockedPassIds[prodId] and not isPassOwned(key, info, inv) then
+				local cost = getPassEssenceCost(prodId, key, robuxPerEssence) or 0
+				local entry = {
+					Key = key,
+					Name = tostring(info.DisplayName or key),
+					ProductId = prodId,
+					EssenceCost = cost,
+				}
+				if isDungeon then
+					table.insert(dungeonMissing, entry)
+				else
+					table.insert(otherMissing, entry)
+				end
+			end
+		end
+	end
+
+	-- With Golden Seal (1 Seal = any pass), buy the highest-Essence-value pass first within each group
+	local function sortMostExpensive(a, b)
+		if a.EssenceCost ~= b.EssenceCost then
+			return a.EssenceCost > b.EssenceCost
+		end
+		return a.Key < b.Key
+	end
+	table.sort(dungeonMissing, sortMostExpensive)
+	table.sort(otherMissing, sortMostExpensive)
+
+	local queue = {}
+	for _, p in ipairs(dungeonMissing) do
+		table.insert(queue, p)
+	end
+	local extraProdId = (type(towerCfg) == "table" and tonumber(towerCfg.ExtraUnitProductId)) or 3735171300
+	if (not Config.AutoEssencePasses or Config.AutoEssencePasses.UnlockFifthUnit ~= false)
+		and extraProdId > 0 and not _sealBlockedPassIds[extraProdId] and not isExtraUnitUnlocked() then
+		table.insert(queue, {
+			Key = "ExtraUnit",
+			Name = "+1 Dungeon Unit Slot",
+			ProductId = extraProdId,
+			EssenceCost = (type(towerCfg) == "table" and tonumber(towerCfg.ExtraUnitEssence)) or 15,
+		})
+	end
+	for _, p in ipairs(otherMissing) do
+		table.insert(queue, p)
+	end
+
+	local didWork = false
+	for _, item in ipairs(queue) do
+		if not isActiveFn() or seals <= reserve then
+			break
+		end
+		Session.CurrentState = "BuyGoldenSeal"
+		Session.Detail = string.format("Seal (>%d): Buying %s", reserve, item.Name)
+		local ok, res = GameBridge.Invoke("Monetization", "BuyWithSeal", item.ProductId)
+		if ok and type(res) == "table" and res.Success then
+			didWork = true
+			Session.Counts.ShopBuys += 1
+			task.wait(0.3)
+			seals = math.floor(tonumber(LocalPlayer:GetAttribute("GoldenSealCount")) or math.max(0, seals - 1))
+		else
+			local reason = type(res) == "table" and tostring(res.Reason or "") or ""
+			if reason == "Owned" or reason == "Limited" or reason == "RobuxOnly" or reason == "NotSold" then
+				_sealBlockedPassIds[item.ProductId] = true
+			else
+				break
+			end
+		end
+	end
+	return didWork, seals
+end
 
 local function runAutoBuyGoldenSeal(isActiveFn)
 	local cfg = Config.AutoGoldenSeal
@@ -3728,40 +3825,49 @@ local function runAutoBuyGoldenSeal(isActiveFn)
 		end
 	end
 
-	if #targets == 0 then
-		return false
+	local didWork = false
+
+	if #targets > 0 then
+		-- Prioritize guaranteed Divinity+ before Variant offers, then highest rarity first (Above All > Divinity)
+		table.sort(targets, function(a, b)
+			if a.IsVariant ~= b.IsVariant then
+				return not a.IsVariant
+			end
+			if a.Rank ~= b.Rank then
+				return a.Rank > b.Rank
+			end
+			return a.Name < b.Name
+		end)
+
+		for _, u in ipairs(targets) do
+			if not isActiveFn() or seals <= 0 then
+				break
+			end
+			Session.CurrentState = "BuyGoldenSeal"
+			Session.Detail = string.format("Seal: Buying %s (%d/%d left)", u.Name, u.Left, u.MaxStock)
+			local ok, res = GameBridge.Invoke("Monetization", "BuyWithSeal", u.ProductId)
+			if ok and type(res) == "table" and res.Success then
+				_sealDoneKeys[u.StockKey] = true
+				Session.Counts.ShopBuys += 1
+				didWork = true
+				task.wait(0.3)
+				seals = math.floor(tonumber(LocalPlayer:GetAttribute("GoldenSealCount")) or math.max(0, seals - 1))
+			else
+				local reason = type(res) == "table" and tostring(res.Reason or "") or ""
+				if reason == "Limited" or reason == "SoldOut" or reason == "RobuxOnly" or reason == "NotSold" then
+					_sealDoneKeys[u.StockKey] = true
+				end
+			end
+		end
 	end
 
-	-- Prioritize guaranteed Divinity+ before Variant offers, then highest rarity first (Above All > Divinity)
-	table.sort(targets, function(a, b)
-		if a.IsVariant ~= b.IsVariant then
-			return not a.IsVariant
-		end
-		if a.Rank ~= b.Rank then
-			return a.Rank > b.Rank
-		end
-		return a.Name < b.Name
-	end)
-
-	local didWork = false
-	for _, u in ipairs(targets) do
-		if not isActiveFn() or seals <= 0 then
-			break
-		end
-		Session.CurrentState = "BuyGoldenSeal"
-		Session.Detail = string.format("Seal: Buying %s (%d/%d left)", u.Name, u.Left, u.MaxStock)
-		local ok, res = GameBridge.Invoke("Monetization", "BuyWithSeal", u.ProductId)
-		if ok and type(res) == "table" and res.Success then
-			_sealDoneKeys[u.StockKey] = true
-			Session.Counts.ShopBuys += 1
+	-- Spend any excess Golden Seals above reserve (default > 2) on missing Gamepasses / 5th Slot
+	local reserve = math.max(0, tonumber(cfg.ReserveForUnits) or 2)
+	if cfg.BuyPassesAboveReserve ~= false and seals > reserve and isActiveFn() then
+		local boughtPass
+		boughtPass, seals = buyExcessSealPasses(seals, reserve, isActiveFn)
+		if boughtPass then
 			didWork = true
-			task.wait(0.3)
-			seals = math.floor(tonumber(LocalPlayer:GetAttribute("GoldenSealCount")) or math.max(0, seals - 1))
-		else
-			local reason = type(res) == "table" and tostring(res.Reason or "") or ""
-			if reason == "Limited" or reason == "SoldOut" or reason == "RobuxOnly" or reason == "NotSold" then
-				_sealDoneKeys[u.StockKey] = true
-			end
 		end
 	end
 
