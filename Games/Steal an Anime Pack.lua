@@ -53,7 +53,7 @@ local DefaultConfig = {
 
 	-- Performance & Safety
 	Disable3DRender = false,
-	FpsCap = 20,                -- Lock FPS (0 or false to disable); re-applied periodically to prevent bounce-back
+	FpsCap = 15,                -- Lock FPS (0 or false to disable); re-applied periodically to prevent bounce-back
 	PotatoMode = true,          -- Ultra-low graphics FPS boost (SmoothPlastic, no textures/shadows/VFX/particles)
 	SkipCutscenes = true,       -- Skip all cinematics, intros, pack-open animations, and camera hijacks
 	LowGraphics = true,
@@ -125,6 +125,7 @@ local DefaultConfig = {
 		TopCount = 5,
 		MinGrade = "Z",             -- Stop rolling Grade at Z or higher (Z, Z+, God, Infinity, Omega, Dragon, Emperor, Demon, Sigma)
 		TargetTraits = {
+			Blessed = true,
 			Lucky = true,
 		},
 		MaxRollsPerPass = 0,        -- 0 = roll continuously until target reached or out of Gems/TraitRerolls
