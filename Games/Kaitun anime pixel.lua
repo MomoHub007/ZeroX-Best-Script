@@ -282,7 +282,11 @@
 			remoteCooldown = 0.25,
 			claimInterval = 25,
 			maxConsecutiveFailures = 8,
+			recoveryCooldown = 10,
 			battleStallTimeout = 90,
+			antiAfk = true,
+			autoRequeueOnTeleport = true,
+			requeueLoaderUrl = "https://zerox-loader.zeroxscripthub.workers.dev/run",
 			debug = false,
 		},
 		Settings = {
@@ -6368,6 +6372,66 @@
 			HUD.Build(maid, Runner.TogglePause, Runner.Stop)
 		end)
 
+		-- Anti-AFK (prevents Roblox 20-minute idle disconnect)
+		if Config.Runtime.antiAfk ~= false then
+			runStage("AntiAfk.Attach", function()
+				local okVU, VirtualUser = pcall(game.GetService, game, "VirtualUser")
+				if okVU and VirtualUser then
+					maid:Give(LocalPlayer.Idled:Connect(function()
+						pcall(function()
+							VirtualUser:CaptureController()
+							VirtualUser:ClickButton2(Vector2.new(0, 0))
+						end)
+					end))
+				end
+			end)
+		end
+
+		-- Auto-Requeue on Teleport (keeps Kaitun running if the game's AFK Rejoin teleports the player)
+		if Config.Runtime.autoRequeueOnTeleport ~= false then
+			runStage("TeleportRequeue.Attach", function()
+				local queueFn: ((string) -> ())? = nil
+				if type(queue_on_teleport) == "function" then
+					queueFn = queue_on_teleport
+				elseif type(queueonteleport) == "function" then
+					queueFn = queueonteleport
+				elseif type(syn) == "table" and type(syn.queue_on_teleport) == "function" then
+					queueFn = syn.queue_on_teleport
+				elseif type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" then
+					queueFn = fluxus.queue_on_teleport
+				end
+				if not queueFn then
+					return
+				end
+				local queuedThisRun = false
+				maid:Give(LocalPlayer.OnTeleport:Connect(function(tpState)
+					if queuedThisRun then
+						return
+					end
+					if tpState ~= Enum.TeleportState.Started and tpState ~= Enum.TeleportState.InProgress then
+						return
+					end
+					local keyVal = (type(env.SCRIPT_KEY) == "string" and env.SCRIPT_KEY ~= "") and env.SCRIPT_KEY or nil
+					local loaderBase = tostring(Config.Runtime.requeueLoaderUrl or "https://zerox-loader.zeroxscripthub.workers.dev/run")
+					if not keyVal or loaderBase == "" then
+						return
+					end
+					queuedThisRun = true
+					local parts: { string } = {
+						("getgenv().SCRIPT_KEY = %q"):format(keyVal),
+					}
+					if type(env.APL_Config) == "table" then
+						local okEnc, cfgJson = pcall(HttpService.JSONEncode, HttpService, env.APL_Config)
+						if okEnc and type(cfgJson) == "string" and #cfgJson > 0 and #cfgJson < 16384 then
+							table.insert(parts, ("local _okCfg,_cfg = pcall(function() return game:GetService('HttpService'):JSONDecode(%q) end); if _okCfg and type(_cfg) == 'table' then getgenv().APL_Config = _cfg end"):format(cfgJson))
+						end
+					end
+					table.insert(parts, ("task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end task.wait(2) local ok,src = pcall(function() return game:HttpGet(%q .. '?key=' .. tostring(getgenv().SCRIPT_KEY or '') .. '&gid=' .. tostring(game.GameId)) end); if ok and type(src) == 'string' then local fn = loadstring(src); if fn then fn() end end end)"):format(loaderBase))
+					pcall(queueFn, table.concat(parts, "\n"))
+				end))
+			end)
+		end
+
 		-- Re-apply FPS lock immediately on window focus changes (PC/Android; skipped on iOS)
 		if canUseFpsCap() then
 			local function reapplyFpsCap()
@@ -6450,11 +6514,20 @@
 					consecutiveFailures += 1
 					logWarn(("Step error (%d/%d): %s"):format(consecutiveFailures, Config.Runtime.maxConsecutiveFailures, tostring(err)))
 					if consecutiveFailures >= Config.Runtime.maxConsecutiveFailures then
-						GameState.status.state = "Halted"
-						GameState.status.action = "Circuit breaker triggered"
-						HUD.Refresh(GameState.GetData(), true)
-						Runner.Stop()
-						return
+						local waitSec = math.max(3, tonumber(Config.Runtime.recoveryCooldown) or 10)
+						local errLine = tostring(err):match("^[^\r\n]+") or "unknown error"
+						if #errLine > 60 then
+							errLine = string.sub(errLine, 1, 57) .. "..."
+						end
+						GameState.status.state = "Recovering"
+						GameState.status.action = ("Retry in %ds: %s"):format(math.floor(waitSec), errLine)
+						HUD.Refresh(GameState.GetData(), false)
+						consecutiveFailures = 0
+						local resumeAt = os.clock() + waitSec
+						while active and runId == myRun and os.clock() < resumeAt do
+							task.wait(0.5)
+						end
+						continue
 					end
 				end
 				task.wait(Config.Runtime.tickInterval)
