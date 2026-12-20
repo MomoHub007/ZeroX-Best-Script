@@ -510,6 +510,8 @@
 			-- "damage" -> Damage units | "support" -> Healer & Support units | "tank" -> Tank units
 			roleOverride = {
 				-- Damage (DPS)
+				eq_sb_cannon = "damage",
+				glacier_leash = "damage",
 				eq_rd_maw = "damage",
 				eq_ew_scythe = "damage",
 				eq_s2_bat = "damage",
@@ -525,9 +527,12 @@
 				eq_sk_gauntlet = "damage",
 				eq_v2_katana = "damage",
 				eq_gl_staff = "damage",
+				eq_v2_knuckle = "damage",
+				eq_bl_lanza = "damage",
 				eq_sk_sword = "damage",
 				eq_tw_bow = "damage",
 				-- Support / Healer
+				eq_sb_throne = "support",
 				eq_vd_eclipse = "support",
 				eq_vd_staff = "support",
 				eq_vd_crown = "support",
@@ -537,14 +542,20 @@
 				eq_s2_hat = "support",
 				eq_ff_core = "support",
 				-- Tank
+				eq_sb_mantle = "tank",
 				eq_wb_carapace = "tank",
 				eq_sk_bulwark = "tank",
 			},
 			-- Gear Tier List bonuses aligned to Destructoid (verified 1-to-1 against Shared.Equip.Defs)
-			-- S-Tier = 30000, A-Tier = 18000, B-Tier = 8000
+			-- S+ (Divine) = 35000, S-Tier (T1) = 30000, A-Tier (T2) = 18000, B-Tier = 8000
 			tierBonus = {
+				-- S+ Tier (Divine Meta — Destructoid Tier 1 #1)
+				eq_sb_cannon = 35000,   -- Golden Dragon Cannon (Divine)
 				-- S-Tier (Destructoid Tier 1 / Meta)
-				eq_rd_maw = 30000,      -- Gun Devil's Maw
+				glacier_leash = 30000,  -- Glacier Leash (Secret — Pixelmas/Krampus)
+				eq_sb_throne = 30000,   -- Cloud Lotus Throne (Secret — Support/Healer)
+				eq_sb_mantle = 30000,   -- Heavenly Dragon Mantle (Secret — Tank)
+				eq_rd_maw = 30000,      -- Arsenal Horror's Maw (Gun Devil's Maw)
 				eq_ew_scythe = 30000,   -- Beast's End Scythe
 				eq_s2_bat = 30000,      -- Blazing Bat
 				eq_tw_scythe = 30000,   -- Fused Devil Scythe
@@ -558,19 +569,21 @@
 				eq_en_fan = 30000,      -- Thousand-Hand Fan
 				eq_c2_staff = 30000,    -- Three-Section Staff
 				eq_sk_bulwark = 30000,  -- Undying Rose Bulwark
-				-- A-Tier
+				-- A-Tier (Destructoid Tier 2 / Sub-Meta)
 				eq_vd_crown = 18000,    -- Crown of the Void
 				eq_wb_breaker = 18000,  -- Devilbreaker
+				eq_v2_knuckle = 18000,  -- Dragon Knuckle
+				eq_bl_lanza = 18000,    -- Lanza del Relampago
 				eq_sb_robe = 18000,     -- Dragon Emperor Robe
 				eq_gb_hand = 18000,     -- Event Horizon
-				eq_rd_heart = 18000,    -- Gun Devil Heart
+				eq_rd_heart = 18000,    -- Arsenal Horror Heart (Gun Devil Heart)
 				eq_sl_crown = 18000,    -- High Shaman Crown
 				eq_sk_gauntlet = 18000, -- Skeleton Knight Gauntlet
 				eq_v2_katana = 18000,   -- Slime Lord's Katana
 				eq_gl_staff = 18000,    -- Staff of Seven Jewels
 				-- B-Tier
-				eq_ff_core = 8000,      -- Adolla Insect Core
-				eq_sk_sword = 8000,     -- Behelit Sword
+				eq_ff_core = 8000,      -- Cinder Insect Core (Adolla Insect Core)
+				eq_sk_sword = 8000,     -- Fate-Eater Sword (Behelit Sword)
 				eq_tw_bow = 8000,       -- Frostfire Bow
 				eq_s2_hat = 8000,       -- Witch's Hat
 			},
