@@ -169,8 +169,27 @@
 		return false, res
 	end
 
+	local ClientScreens: Instance? = ClientFolder:FindFirstChild("Screens")
+
+	local function findModuleChild(folder: Instance, name: string, waitSec: number?): Instance?
+		local child = folder:FindFirstChild(name)
+		if not child and folder == ClientFolder and ClientScreens then
+			child = ClientScreens:FindFirstChild(name)
+		end
+		if not child and waitSec and waitSec > 0 then
+			child = folder:WaitForChild(name, waitSec)
+			if not child and folder == ClientFolder then
+				ClientScreens = ClientScreens or ClientFolder:FindFirstChild("Screens")
+				if ClientScreens then
+					child = ClientScreens:FindFirstChild(name)
+				end
+			end
+		end
+		return child
+	end
+
 	local function requireChild(folder: Instance, name: string, waitSec: number?, required: boolean?): any
-		local child = folder:FindFirstChild(name) or folder:WaitForChild(name, waitSec or 10)
+		local child = findModuleChild(folder, name, waitSec or 10)
 		if not child then
 			warn(("[APL_Kaitun] Missing module %s.%s"):format(folder.Name, name))
 			return required and nil or {}
@@ -191,7 +210,7 @@
 
 	local function safeRequireAny(folder: Instance, names: { string }, waitSec: number?): any
 		for _, n in ipairs(names) do
-			local child = folder:FindFirstChild(n)
+			local child = findModuleChild(folder, n, 0)
 			if child then
 				local stage = "opt:" .. folder.Name .. "." .. child.Name
 				if not bootStageDisabled(stage) then
@@ -206,7 +225,7 @@
 			end
 		end
 		if waitSec and waitSec > 0 and #names > 0 then
-			local child = folder:WaitForChild(names[1], waitSec)
+			local child = findModuleChild(folder, names[1], waitSec)
 			if child then
 				local stage = "opt:" .. folder.Name .. "." .. child.Name
 				if not bootStageDisabled(stage) then
@@ -241,6 +260,7 @@
 	local BannerUI = requireChild(ClientFolder, "BannerUI", 5, false)
 	local TutorialUI = requireChild(ClientFolder, "TutorialUI", 5, false)
 	local BossRush = safeRequireAny(SharedFolder, { "BossRush" }, 2)
+	local Pixelmas = safeRequireAny(SharedFolder, { "Pixelmas" }, 2)
 	local ServerClock = safeRequireAny(SharedFolder, { "ServerClock" }, 2)
 	local Ramen = safeRequireAny(SharedFolder, { "Ramen" }, 2)
 	local BossRushUI = safeRequireAny(ClientFolder, { "BossRushUI" }, 2)
@@ -613,7 +633,7 @@
 			-- Strict Raid Team Rotation (MrGuider): NEVER enter any Raid unless all 4 heroes of its team are owned AND Awakened
 			strictRaidTeams = true,
 			rotateWinsPerBoss = 10,
-			raidRotationOrder = { "raid_gun", "rb_golem", "rb_twin" },
+			raidRotationOrder = { "raid_gun", "rb_golem", "rb_twin", "krampus" },
 			raidTeams = {
 				raid_gun = {
 					{ "tempest", "braid", "flamemask", "moonfang" }, -- Best Team (MrGuider Abyss)
@@ -629,6 +649,13 @@
 					{ "moonfang", "herox", "lioness", "goddess" }, -- Secondary 1 (MrGuider Speed Swap)
 					{ "knight", "herox", "golden", "scientist" },   -- Secondary 2 (MrGuider No-Divine Abyss)
 					{ "brawler", "watergod", "curse", "braid" },    -- Secondary 3 (MrGuider Budget Team)
+				},
+				krampus = {
+					{ "tempest", "braid", "flamemask", "moonfang" },     -- Gun Devil Abyss Squad
+					{ "lioness", "scientist", "ashknight", "firefoot" }, -- Siege Golem Abyss Squad
+					{ "knight", "herox", "soulking", "goddess" },        -- Twin Devils Meta Squad
+					{ "tempest", "braid", "flamemask", "watergod" },     -- Secondary Watergod Squad
+					{ "brawler", "watergod", "curse", "braid" },         -- Budget Awakened Squad
 				},
 			},
 			-- Auto-progress gear from Tier A -> Tier S across soloable Raid bosses & Story before Gun Devil endgame
@@ -648,6 +675,22 @@
 			-- Backoff after a Boss Rush defeat (seconds: 1200 = 20 minutes)
 			lossCooldown = 1200,
 			retryCooldown = 15,
+		},
+		Pixelmas = {
+			enabled = true,
+			autoClaimQuests = true,
+			autoBuyShop = true,
+			-- Priority order for Pixelmas Shop items (bought before spending Shards on Crystals when saveForShopBeforeCrystal = true)
+			shopPriority = { "yule", "santa", "mythic", "capsule", "crest", "ore", "egg", "ticket" },
+			saveForShopBeforeCrystal = true,
+			autoOpenCrystal = true,
+			autoHatchWinterEgg = true,
+			-- Automatically enter Krampus Raid when a Pixelmas daily quest requires "Win Krampus raids"
+			autoKrampusQuest = true,
+			-- Set true to farm Krampus Raid continuously even when no Krampus daily quest is active
+			farmKrampusAlways = false,
+			actionCooldown = 2.0,
+			failureCooldown = 15,
 		},
 		HUD = {
 			enabled = true,
@@ -1703,7 +1746,41 @@
 		return unawakened
 	end
 
+	local function isRaidBossAvailable(bossKey: string): boolean
+		if bossKey == "krampus" then
+			if not (Config.Pixelmas and Config.Pixelmas.enabled and type(Pixelmas) == "table") then
+				return false
+			end
+			if not (type(Raid) == "table" and type(Raid.Bosses) == "table" and Raid.Bosses.krampus ~= nil) then
+				return false
+			end
+			if type(Pixelmas.Enabled) == "table" and type(Pixelmas.Enabled.Get) == "function" then
+				local okEn, en = pcall(function() return Pixelmas.Enabled:Get() end)
+				if okEn and en == false then
+					return false
+				end
+			end
+			if type(Pixelmas.IsOpen) == "function" then
+				local nowU = os.time()
+				if type(ServerClock) == "table" and type(ServerClock.Now) == "function" then
+					local okT, t = pcall(ServerClock.Now)
+					if okT and type(t) == "number" and t > 0 then
+						nowU = t
+					end
+				end
+				local okO, open = pcall(Pixelmas.IsOpen, nowU)
+				if okO and open == false then
+					return false
+				end
+			end
+		end
+		return true
+	end
+
 	local function getReadyTeamForRaidBoss(data: { [string]: any }, bossKey: string): { string }?
+		if not isRaidBossAvailable(bossKey) then
+			return nil
+		end
 		local teamsMap = type(Config.Raid.raidTeams) == "table" and Config.Raid.raidTeams or nil
 		local variants = teamsMap and teamsMap[bossKey] or nil
 		if type(variants) ~= "table" then
@@ -2970,22 +3047,35 @@
 			end
 		end
 
-		-- 3. Auto-Hatch all eggs in bag ("beast" eggs first, then "egg" Pet Eggs) if storage has room
+		-- 3. Auto-Hatch all eggs in bag ("winter_egg" first, then "beast" eggs, then "egg" Pet Eggs) if storage has room
 		if Config.Pet.autoHatch and type(Pets.Eggs) == "function" and type(Pets.Room) == "function" then
 			local okRoom, room = pcall(Pets.Room, data)
 			local freeSlots = (okRoom and tonumber(room)) or 0
 			if freeSlots > 0 then
 				local hatchCap = tonumber(Pets.HatchMany) or 10
-				for _, eggKind in ipairs({ "beast", "egg" }) do
+				local eggOrder = (Config.Pixelmas and Config.Pixelmas.enabled and Config.Pixelmas.autoHatchWinterEgg ~= false)
+					and { "winter_egg", "beast", "egg" }
+					or { "beast", "egg" }
+				for _, eggKind in ipairs(eggOrder) do
 					if now >= (GameState.cooldowns.pet["hatch_" .. eggKind] or 0) then
-						local okE, eggCount = pcall(Pets.Eggs, data, eggKind)
-						local cnt = (okE and tonumber(eggCount)) or 0
+						local cnt = 0
+						if eggKind == "winter_egg" then
+							cnt = tonumber(data.winterEggs) or 0
+							if cnt <= 0 then
+								local okE, eggCount = pcall(Pets.Eggs, data, eggKind)
+								cnt = (okE and tonumber(eggCount)) or 0
+							end
+						else
+							local okE, eggCount = pcall(Pets.Eggs, data, eggKind)
+							cnt = (okE and tonumber(eggCount)) or 0
+						end
 						if cnt > 0 then
 							local toOpen = math.clamp(math.min(cnt, freeSlots), 1, hatchCap)
 							return {
 								kind = "hatch",
 								eggKind = eggKind,
 								count = toOpen,
+								haveCount = cnt,
 								petId = "hatch_" .. eggKind,
 							}
 						end
@@ -5210,6 +5300,213 @@
 		return false
 	end
 
+	local PixelmasHelper = {
+		lastRunAt = 0,
+		failUntil = {} :: { [string]: number },
+	}
+
+	function PixelmasHelper.getNowUnix(): number
+		if type(ServerClock) == "table" and type(ServerClock.Now) == "function" then
+			local ok, t = pcall(ServerClock.Now)
+			if ok and type(t) == "number" and t > 0 then
+				return t
+			end
+		end
+		return os.time()
+	end
+
+	function PixelmasHelper.isOpen(): boolean
+		if not (Config.Pixelmas and Config.Pixelmas.enabled and type(Pixelmas) == "table") then
+			return false
+		end
+		if type(Pixelmas.Enabled) == "table" and type(Pixelmas.Enabled.Get) == "function" then
+			local okEn, en = pcall(function()
+				return Pixelmas.Enabled:Get()
+			end)
+			if okEn and en == false then
+				return false
+			end
+		end
+		if type(Pixelmas.IsOpen) == "function" then
+			local okO, open = pcall(Pixelmas.IsOpen, PixelmasHelper.getNowUnix())
+			if okO and type(open) == "boolean" then
+				return open
+			end
+		end
+		return true
+	end
+
+	function PixelmasHelper.getDay(): number
+		local secPerDay = (type(Pixelmas) == "table" and tonumber(Pixelmas.SecondsPerDay)) or 86400
+		return math.floor(PixelmasHelper.getNowUnix() / secPerDay)
+	end
+
+	function PixelmasHelper.getRows(data: { [string]: any }, day: number): { { [string]: any } }?
+		if type(Pixelmas) ~= "table" or type(Pixelmas.Rows) ~= "function" then
+			return nil
+		end
+		local ok, rows = pcall(Pixelmas.Rows, data.quest, data.pixelmas, day)
+		if ok and type(rows) == "table" then
+			return rows
+		end
+		return nil
+	end
+
+	function PixelmasHelper.needsKrampusRaid(data: { [string]: any }): boolean
+		if not PixelmasHelper.isOpen() then
+			return false
+		end
+		if not (type(Raid) == "table" and type(Raid.Bosses) == "table" and Raid.Bosses.krampus ~= nil) then
+			return false
+		end
+		if Config.Pixelmas.farmKrampusAlways == true then
+			return true
+		end
+		if Config.Pixelmas.autoKrampusQuest == false then
+			return false
+		end
+		local day = PixelmasHelper.getDay()
+		local rows = PixelmasHelper.getRows(data, day)
+		if rows then
+			for _, row in ipairs(rows) do
+				if type(row) == "table" and row.stat == "krampus" and not row.claimed then
+					local prog = tonumber(row.progress) or 0
+					local goal = tonumber(row.goal) or 1
+					if prog < goal then
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	function PixelmasHelper.tryRun(data: { [string]: any }): boolean
+		if not PixelmasHelper.isOpen() then
+			return false
+		end
+		local now = os.clock()
+		local cd = tonumber(Config.Pixelmas.actionCooldown) or 2.0
+		if now - PixelmasHelper.lastRunAt < cd then
+			return false
+		end
+		local failCd = tonumber(Config.Pixelmas.failureCooldown) or 15
+		local day = PixelmasHelper.getDay()
+
+		-- 1. Auto-Claim Pixelmas Daily Quests + All-Five Bonus (rows 1..6)
+		if Config.Pixelmas.autoClaimQuests ~= false then
+			local rows = PixelmasHelper.getRows(data, day)
+			if rows then
+				for idx, row in ipairs(rows) do
+					if type(row) == "table" and not row.claimed then
+						local prog = tonumber(row.progress) or 0
+						local goal = tonumber(row.goal) or 1
+						local fk = "claim_" .. tostring(idx)
+						if prog >= goal and now >= (PixelmasHelper.failUntil[fk] or 0) then
+							PixelmasHelper.lastRunAt = now
+							GameState.status.state = "Pixelmas"
+							GameState.status.action = ("Claim Pixelmas quest #%d (%s)"):format(idx, tostring(row.title or row.stat or ""))
+							HUD.Refresh(data, paused)
+							local ok, res = GameBridge.Invoke("PixelmasClaim", day, idx)
+							if ok and (res == true or (type(res) == "table" and res.ok)) then
+								return true
+							end
+							PixelmasHelper.failUntil[fk] = os.clock() + failCd
+							return false
+						end
+					end
+				end
+			end
+		end
+
+		local pmData = type(data.pixelmas) == "table" and data.pixelmas or {}
+		local shards = tonumber(pmData.shards) or 0
+
+		-- 2. Auto-Buy Pixelmas Shop items by shopPriority
+		local anyShopRemaining = false
+		if Config.Pixelmas.autoBuyShop ~= false and type(Pixelmas.Shop) == "table" then
+			local byId: { [string]: any } = {}
+			for _, item in ipairs(Pixelmas.Shop) do
+				if type(item) == "table" and type(item.Id) == "string" then
+					byId[item.Id] = item
+				end
+			end
+			local order = type(Config.Pixelmas.shopPriority) == "table" and Config.Pixelmas.shopPriority or {}
+			for _, itemId in ipairs(order) do
+				local item = byId[itemId]
+				if item then
+					local price = 0
+					if type(item.Price) == "table" and type(item.Price.Get) == "function" then
+						local okP, p = pcall(function() return item.Price:Get() end)
+						price = (okP and tonumber(p)) or 0
+					elseif type(item.Price) == "table" then
+						price = tonumber(item.Price.Value) or 0
+					else
+						price = tonumber(item.Price) or 0
+					end
+
+					local limit = 0
+					if type(item.Limit) == "table" and type(item.Limit.Get) == "function" then
+						local okL, l = pcall(function() return item.Limit:Get() end)
+						limit = (okL and tonumber(l)) or 0
+					elseif type(item.Limit) == "table" then
+						limit = tonumber(item.Limit.Value) or 0
+					else
+						limit = tonumber(item.Limit) or 0
+					end
+
+					local bought = 0
+					if type(Pixelmas.Purchased) == "function" then
+						local okB, b = pcall(Pixelmas.Purchased, pmData, item.Id, item.Daily, day)
+						bought = (okB and tonumber(b)) or 0
+					end
+
+					if limit > 0 and bought < limit then
+						anyShopRemaining = true
+						local fk = "buy_" .. item.Id
+						if price > 0 and shards >= price and now >= (PixelmasHelper.failUntil[fk] or 0) then
+							PixelmasHelper.lastRunAt = now
+							GameState.status.state = "Pixelmas"
+							GameState.status.action = ("Buy Pixelmas: %s (%d Shards)"):format(tostring(item.Name or item.Id), price)
+							HUD.Refresh(data, paused)
+							local ok, res = GameBridge.Invoke("PixelmasBuy", day, item.Id, bought, price)
+							if ok and (res == true or (type(res) == "table" and res.ok)) then
+								return true
+							end
+							PixelmasHelper.failUntil[fk] = os.clock() + failCd
+							return false
+						end
+					end
+				end
+			end
+		end
+
+		-- 3. Auto-Open Pixelmas Crystal (once priority shop items are bought, or immediately if saveForShopBeforeCrystal = false)
+		if Config.Pixelmas.autoOpenCrystal ~= false
+			and (Config.Pixelmas.saveForShopBeforeCrystal == false or not anyShopRemaining)
+			and type(Pixelmas.CrystalPrice) == "function"
+			and now >= (PixelmasHelper.failUntil.crystal or 0)
+		then
+			local okCP, cPrice = pcall(Pixelmas.CrystalPrice)
+			local cost = (okCP and tonumber(cPrice)) or 200
+			if cost > 0 and shards >= cost then
+				local opened = tonumber(pmData.opened) or 0
+				PixelmasHelper.lastRunAt = now
+				GameState.status.state = "Pixelmas"
+				GameState.status.action = ("Open Pixelmas Crystal (%d Shards)"):format(cost)
+				HUD.Refresh(data, paused)
+				local ok, res = GameBridge.Invoke("PixelmasCrystal", 1, opened, nil, cost)
+				if ok and (res == true or (type(res) == "table" and res.ok)) then
+					return true
+				end
+				PixelmasHelper.failUntil.crystal = os.clock() + failCd
+				return false
+			end
+		end
+
+		return false
+	end
+
 	local warnedNilData = false
 	local function step(myRun: number)
 		local data = GameState.GetData()
@@ -5368,6 +5665,11 @@
 			return
 		end
 
+		-- Priority 3.7: Pixelmas Event (Claim Daily Quests + Bonus, Buy Priority Shop Items, Open Frost Crystals)
+		if PixelmasHelper.tryRun(data) then
+			return
+		end
+
 		-- Priority 4: Sync 4-Role / Raid / BossRush Team (always leave Raid/Story back to inf before swapping squad; never interrupt active Boss Rush)
 		local swapCd = tonumber(Config.MetaTeam.teamSwapCooldown) or 3.0
 		if Config.MetaTeam.enabled and not inBossRushNow and needsSwap and #optTeam > 0 and (os.clock() - GameState.lastTeamSwapAt >= swapCd) then
@@ -5493,28 +5795,33 @@
 			and medalBoss ~= nil
 			and medalBossAllowed
 
+		local wantKrampusRaid = (not wantBossRush) and PixelmasHelper.needsKrampusRaid(data)
 		local raidViable = canTryRaidNormal(data)
 		local storyViable = canTryStory(data)
-		local hasEligibleRaid = (not strictMode) or (rotBoss ~= nil)
-		local gearProg = (not wantBossRush and not needMedalRaid and Config.Raid.enabled and raidViable and hasEligibleRaid)
+		local hasEligibleRaid = (not strictMode) or (rotBoss ~= nil) or wantKrampusRaid
+		local gearProg = (not wantBossRush and not wantKrampusRaid and not needMedalRaid and Config.Raid.enabled and raidViable and hasEligibleRaid)
 			and findGearProgressionTarget(data, activeTeam) or nil
-		local wantRaid = (not wantBossRush) and ((needMedalRaid and raidViable)
+		local wantRaid = (not wantBossRush) and ((wantKrampusRaid and raidViable)
+			or (needMedalRaid and raidViable)
 			or (Config.Raid.enabled and raidViable and hasEligibleRaid and (gearProg == nil or gearProg.mode == "raid")))
 
 		if wantBossRush then
 			-- Active Boss Rush: skip Raid/Story/Infinite dispatch and continue to background PowerUp/Pet/Crest
 		elseif wantRaid then
-			local bossKey = if needMedalRaid
-				then tostring(awkMatPlan.bossKey)
+			local bossKey = if wantKrampusRaid
+				then "krampus"
+				elseif needMedalRaid then tostring(awkMatPlan.bossKey)
 				elseif strictMode and rotBoss then rotBoss
 				elseif gearProg and gearProg.bossKey then tostring(gearProg.bossKey)
 				else tostring(Config.Raid.bossKey or Raid.BossKey or "raid_gun")
-			local diffId = if needMedalRaid
+			local diffId = if needMedalRaid and not wantKrampusRaid
 				then math.clamp(tonumber(Config.AwakenFarm.medalRaidDiffId) or 1, 1, #(Raid.Diffs or { 1, 2, 3 }))
 				else pickAdaptiveRaidDiff(data, bossKey)
 			local diffName = (Raid.Diffs and Raid.Diffs[diffId] and Raid.Diffs[diffId].name) or ("D" .. tostring(diffId))
 
-			if needMedalRaid then
+			if wantKrampusRaid then
+				GameState.status.stageSummary = ("PIXELMAS krampus (%s)"):format(diffName)
+			elseif needMedalRaid then
 				GameState.status.stageSummary = ("MEDAL %s (%s)"):format(awkMatPlan.charKey, bossKey)
 			elseif strictMode then
 				local rotTarget = math.max(1, tonumber(Config.Raid.rotateWinsPerBoss) or 5)
@@ -5769,12 +6076,19 @@
 					end
 				end
 			elseif petAct.kind == "hatch" then
-				local verb = petAct.eggKind == "beast" and "beast" or "hatch"
 				GameState.status.action = ("Hatch %dx %s egg"):format(petAct.count, petAct.eggKind)
 				HUD.Refresh(data, paused)
-				local ok, res = GameBridge.Invoke("Pet", verb, petAct.count)
-				if ok and type(res) == "table" and res.ok then
-					petOk = true
+				if petAct.eggKind == "winter_egg" then
+					local ok, res = GameBridge.Invoke("PixelmasCrystal", "winter_egg", petAct.haveCount or petAct.count, petAct.count)
+					if ok and (res == true or (type(res) == "table" and res.ok)) then
+						petOk = true
+					end
+				else
+					local verb = petAct.eggKind == "beast" and "beast" or "hatch"
+					local ok, res = GameBridge.Invoke("Pet", verb, petAct.count)
+					if ok and type(res) == "table" and res.ok then
+						petOk = true
+					end
 				end
 			elseif petAct.kind == "fuse" then
 				if petAct.isStarTransfer then
