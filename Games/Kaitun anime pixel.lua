@@ -815,14 +815,38 @@
 	--------------------------------------------------------------------------------
 	-- 3. Logger & Maid
 	--------------------------------------------------------------------------------
+	local UILog = {
+		maxEntries = 60,
+		entries = {} :: { { ts: string, level: string, msg: string } },
+		onPush = nil :: (({ ts: string, level: string, msg: string }) -> ())?,
+	}
+
+	function UILog.push(level: string, msg: string)
+		local okDate, ts = pcall(os.date, "%H:%M:%S")
+		local entry = {
+			ts = (okDate and type(ts) == "string") and ts or "00:00:00",
+			level = level,
+			msg = tostring(msg),
+		}
+		table.insert(UILog.entries, entry)
+		while #UILog.entries > UILog.maxEntries do
+			table.remove(UILog.entries, 1)
+		end
+		if UILog.onPush then
+			pcall(UILog.onPush, entry)
+		end
+	end
+
 	local function logDebug(msg: string)
 		if Config.Runtime.debug then
 			print("[APL_Kaitun] " .. msg)
+			UILog.push("INFO", msg)
 		end
 	end
 
 	local function logWarn(msg: string)
 		warn("[APL_Kaitun] " .. msg)
+		UILog.push("WARN", msg)
 	end
 
 	type MaidTask = RBXScriptConnection | Instance | thread | (() -> ())
@@ -3314,6 +3338,12 @@
 		wingRightImg = nil :: ImageLabel?,
 		lastRenderAt = 0,
 		pauseBtn = nil :: TextButton?,
+		logBtn = nil :: TextButton?,
+		logPanel = nil :: Frame?,
+		logScroll = nil :: ScrollingFrame?,
+		logLabels = {} :: { TextLabel },
+		logOpen = false,
+		lastActionLog = "",
 		hidden = false,
 	}
 
@@ -3622,10 +3652,10 @@
 		wingRight.Parent = root
 		HUD.wingRightImg = wingRight
 
-		-- Top-Right Controls (PAUSE | - Hide UI | X)
+		-- Top-Right Controls (LOG | PAUSE | - Hide UI | X)
 		local ctrlBar = Instance.new("Frame")
 		ctrlBar.Name = "TopRightControls"
-		ctrlBar.Size = UDim2.fromOffset(214, 30)
+		ctrlBar.Size = UDim2.fromOffset(274, 30)
 		ctrlBar.Position = UDim2.new(1, -18, 0, 14)
 		ctrlBar.AnchorPoint = Vector2.new(1, 0)
 		ctrlBar.BackgroundTransparency = 1
@@ -3661,10 +3691,12 @@
 			return b
 		end
 
+		local logBtn = makeTopBtn("LOG", 52, Color3.fromRGB(26, 22, 68), Color3.fromRGB(96, 210, 255))
 		local pauseBtn = makeTopBtn("PAUSE", 62, Color3.fromRGB(36, 56, 130), Color3.fromRGB(95, 145, 255))
 		local hideBtn = makeTopBtn("- Hide UI", 86, Color3.fromRGB(24, 15, 54), Color3.fromRGB(130, 85, 255))
 		local closeBtn = makeTopBtn("X", 28, Color3.fromRGB(135, 30, 48), Color3.fromRGB(240, 85, 110))
 		HUD.pauseBtn = pauseBtn
+		HUD.logBtn = logBtn
 
 		-- Floating "+ Show UI" pill when dashboard is hidden
 		local showBtn = Instance.new("TextButton")
@@ -4341,6 +4373,166 @@
 		statusSub.Parent = statusCard
 		HUD.labels.statusSub = statusSub
 
+		-- Toggleable Activity Log Drawer (bottom-left overlay on root)
+		local logPanel = Instance.new("Frame")
+		logPanel.Name = "ActivityLogPanel"
+		logPanel.Size = UDim2.new(0.48, 0, 0.44, 0)
+		logPanel.Position = UDim2.new(0, 16, 1, -16)
+		logPanel.AnchorPoint = Vector2.new(0, 1)
+		logPanel.BackgroundTransparency = 0.08
+		logPanel.Visible = false
+		logPanel.ZIndex = 45
+		stylePanel(logPanel, Color3.fromRGB(14, 10, 34), Color3.fromRGB(96, 210, 255), 12, 1.5)
+		local logConstraint = Instance.new("UISizeConstraint")
+		logConstraint.MinSize = Vector2.new(280, 160)
+		logConstraint.MaxSize = Vector2.new(540, 340)
+		logConstraint.Parent = logPanel
+		logPanel.Parent = root
+		HUD.logPanel = logPanel
+		HUD.logOpen = false
+
+		local logHdr = Instance.new("Frame")
+		logHdr.Size = UDim2.new(1, -16, 0, 26)
+		logHdr.Position = UDim2.fromOffset(8, 6)
+		logHdr.BackgroundTransparency = 1
+		logHdr.ZIndex = 46
+		logHdr.Parent = logPanel
+
+		local logTitle = Instance.new("TextLabel")
+		logTitle.Size = UDim2.new(1, -96, 1, 0)
+		logTitle.BackgroundTransparency = 1
+		logTitle.Font = Enum.Font.GothamBlack
+		logTitle.TextSize = 12
+		logTitle.TextColor3 = Color3.fromRGB(120, 224, 255)
+		logTitle.TextXAlignment = Enum.TextXAlignment.Left
+		logTitle.Text = "ACTIVITY LOG"
+		logTitle.ZIndex = 47
+		logTitle.Parent = logHdr
+
+		local logClearBtn = Instance.new("TextButton")
+		logClearBtn.Size = UDim2.fromOffset(52, 22)
+		logClearBtn.Position = UDim2.new(1, -80, 0.5, -11)
+		logClearBtn.BackgroundColor3 = Color3.fromRGB(34, 24, 72)
+		logClearBtn.Font = Enum.Font.GothamBold
+		logClearBtn.TextSize = 10
+		logClearBtn.TextColor3 = Color3.fromRGB(220, 232, 255)
+		logClearBtn.Text = "CLEAR"
+		logClearBtn.ZIndex = 47
+		local clrC = Instance.new("UICorner")
+		clrC.CornerRadius = UDim.new(0, 6)
+		clrC.Parent = logClearBtn
+		logClearBtn.Parent = logHdr
+
+		local logCloseBtn = Instance.new("TextButton")
+		logCloseBtn.Size = UDim2.fromOffset(22, 22)
+		logCloseBtn.Position = UDim2.new(1, -22, 0.5, -11)
+		logCloseBtn.BackgroundColor3 = Color3.fromRGB(120, 28, 46)
+		logCloseBtn.Font = Enum.Font.GothamBold
+		logCloseBtn.TextSize = 10
+		logCloseBtn.TextColor3 = Color3.fromRGB(255, 240, 245)
+		logCloseBtn.Text = "X"
+		logCloseBtn.ZIndex = 47
+		local clsC = Instance.new("UICorner")
+		clsC.CornerRadius = UDim.new(0, 6)
+		clsC.Parent = logCloseBtn
+		logCloseBtn.Parent = logHdr
+
+		local logScroll = Instance.new("ScrollingFrame")
+		logScroll.Name = "LogScroll"
+		logScroll.Size = UDim2.new(1, -16, 1, -40)
+		logScroll.Position = UDim2.fromOffset(8, 34)
+		logScroll.BackgroundColor3 = Color3.fromRGB(10, 7, 24)
+		logScroll.BackgroundTransparency = 0.25
+		logScroll.BorderSizePixel = 0
+		logScroll.ScrollBarThickness = 4
+		logScroll.ScrollBarImageColor3 = Color3.fromRGB(96, 210, 255)
+		logScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+		logScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		logScroll.ZIndex = 46
+		local scrC = Instance.new("UICorner")
+		scrC.CornerRadius = UDim.new(0, 8)
+		scrC.Parent = logScroll
+		local scrPad = Instance.new("UIPadding")
+		scrPad.PaddingTop = UDim.new(0, 4)
+		scrPad.PaddingBottom = UDim.new(0, 4)
+		scrPad.PaddingLeft = UDim.new(0, 6)
+		scrPad.PaddingRight = UDim.new(0, 6)
+		scrPad.Parent = logScroll
+		local scrList = Instance.new("UIListLayout")
+		scrList.FillDirection = Enum.FillDirection.Vertical
+		scrList.SortOrder = Enum.SortOrder.LayoutOrder
+		scrList.Padding = UDim.new(0, 2)
+		scrList.Parent = logScroll
+		logScroll.Parent = logPanel
+		HUD.logScroll = logScroll
+
+		local logSeq = 0
+		local function appendLogLabel(entry: { ts: string, level: string, msg: string })
+			if not HUD.logScroll then
+				return
+			end
+			logSeq += 1
+			local col = Color3.fromRGB(215, 232, 255)
+			if entry.level == "WARN" then
+				col = Color3.fromRGB(255, 206, 92)
+			elseif entry.level == "ERR" then
+				col = Color3.fromRGB(255, 108, 122)
+			elseif entry.level == "OK" then
+				col = Color3.fromRGB(115, 255, 175)
+			end
+			local row = Instance.new("TextLabel")
+			row.LayoutOrder = logSeq
+			row.Size = UDim2.new(1, -6, 0, 0)
+			row.AutomaticSize = Enum.AutomaticSize.Y
+			row.BackgroundTransparency = 1
+			row.Font = Enum.Font.Code
+			row.TextSize = 11
+			row.TextWrapped = true
+			row.TextXAlignment = Enum.TextXAlignment.Left
+			row.TextYAlignment = Enum.TextYAlignment.Top
+			row.TextColor3 = col
+			row.Text = ("[%s] %s"):format(entry.ts, entry.msg)
+			row.ZIndex = 47
+			row.Parent = HUD.logScroll
+			table.insert(HUD.logLabels, row)
+			while #HUD.logLabels > UILog.maxEntries do
+				local old = table.remove(HUD.logLabels, 1)
+				if old then
+					old:Destroy()
+				end
+			end
+			task.defer(function()
+				if HUD.logScroll then
+					HUD.logScroll.CanvasPosition = Vector2.new(0, math.max(0, HUD.logScroll.AbsoluteCanvasSize.Y - HUD.logScroll.AbsoluteWindowSize.Y))
+				end
+			end)
+		end
+
+		for _, existing in ipairs(UILog.entries) do
+			appendLogLabel(existing)
+		end
+		UILog.onPush = appendLogLabel
+
+		local function setLogOpen(open: boolean)
+			HUD.logOpen = open
+			logPanel.Visible = open
+			logBtn.BackgroundColor3 = open and Color3.fromRGB(32, 92, 130) or Color3.fromRGB(26, 22, 68)
+		end
+
+		maid:Give(logBtn.MouseButton1Click:Connect(function()
+			setLogOpen(not HUD.logOpen)
+		end))
+		maid:Give(logCloseBtn.MouseButton1Click:Connect(function()
+			setLogOpen(false)
+		end))
+		maid:Give(logClearBtn.MouseButton1Click:Connect(function()
+			table.clear(UILog.entries)
+			for _, lbl in ipairs(HUD.logLabels) do
+				lbl:Destroy()
+			end
+			table.clear(HUD.logLabels)
+		end))
+
 		mountGui(gui)
 		HUD.gui = gui
 		maid:Give(gui)
@@ -4377,6 +4569,17 @@
 			return
 		end
 		local now = os.clock()
+		local curActionKey = tostring(GameState.status.state or "") .. "|" .. tostring(GameState.status.action or "")
+		if curActionKey ~= HUD.lastActionLog and GameState.status.action and GameState.status.action ~= "" then
+			HUD.lastActionLog = curActionKey
+			local lvl = "INFO"
+			if GameState.status.state == "Recovering" or GameState.status.state == "Halted" then
+				lvl = "ERR"
+			elseif GameState.status.state == "Pixelmas" or GameState.status.state == "AutoGear" or GameState.status.state == "AutoPet" then
+				lvl = "OK"
+			end
+			UILog.push(lvl, ("[%s] %s"):format(tostring(GameState.status.state), tostring(GameState.status.action)))
+		end
 		if now - HUD.lastRenderAt < Config.HUD.updateInterval then
 			return
 		end
@@ -6318,6 +6521,13 @@
 		HUD.wingLeftImg = nil
 		HUD.wingRightImg = nil
 		HUD.pauseBtn = nil
+		HUD.logBtn = nil
+		HUD.logPanel = nil
+		HUD.logScroll = nil
+		HUD.logOpen = false
+		HUD.lastActionLog = ""
+		UILog.onPush = nil
+		table.clear(HUD.logLabels)
 		HUD.hidden = false
 		table.clear(HUD.labels)
 		table.clear(HUD.lastText)
