@@ -4702,7 +4702,9 @@ local function addStroke(inst, color, thickness, transparency)
 	s.Color = color or Color3.fromRGB(115, 80, 235)
 	s.Thickness = thickness or 1.5
 	s.Transparency = transparency or 0.15
-	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	pcall(function()
+		s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	end)
 	s.Parent = inst
 	return s
 end
@@ -4738,7 +4740,9 @@ local function makeText(parent, text, size, pos, fontSize, color, bold, alignX)
 	lbl.TextSize = fontSize
 	lbl.TextColor3 = color or Color3.fromRGB(240, 244, 255)
 	lbl.TextXAlignment = alignX or Enum.TextXAlignment.Left
-	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	pcall(function()
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	end)
 	lbl.Text = text
 	lbl.Parent = parent
 	return lbl
@@ -4765,29 +4769,67 @@ local function makeActionBtn(parent, text, size, pos, c1, c2, callback, maid)
 	return b
 end
 
-function StatusHud.Create(maid, onTogglePause, onToggleRender, onStop)
-	local parent = nil
+local function attachHudGui(gui)
+	-- Clean up any leftover HUD instance in known containers first
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+	local hui = nil
 	if type(gethui) == "function" then
-		local okHui, hui = pcall(gethui)
-		if okHui and typeof(hui) == "Instance" then
-			parent = hui
+		local okHui, resHui = pcall(gethui)
+		if okHui and typeof(resHui) == "Instance" then
+			hui = resHui
 		end
 	end
-	if not parent then
-		local okCg = pcall(function()
-			local test = Instance.new("Folder")
-			test.Parent = CoreGui
-			test:Destroy()
-		end)
-		parent = okCg and CoreGui or LocalPlayer:WaitForChild("PlayerGui")
+	for _, container in ipairs({ CoreGui, hui, pg }) do
+		if typeof(container) == "Instance" then
+			pcall(function()
+				local old = container:FindFirstChild("KaiTanStatusHUD")
+				if old and old ~= gui then
+					old:Destroy()
+				end
+			end)
+		end
 	end
 
+	local function tryParent(container)
+		if typeof(container) ~= "Instance" then
+			return false
+		end
+		-- Reject unparented fake folders or ScreenGui containers (a ScreenGui inside a ScreenGui will NOT render!)
+		if container:IsA("ScreenGui") then
+			return false
+		end
+		if container ~= game and not container:IsDescendantOf(game) then
+			return false
+		end
+		local ok = pcall(function()
+			gui.Parent = container
+		end)
+		return ok and gui.Parent == container
+	end
+
+	-- 1) Prefer CoreGui (renders reliably above game UIs when accessible)
+	if tryParent(CoreGui) then
+		return CoreGui
+	end
+	-- 2) Try gethui() only if it is a valid renderable container inside game (not a ScreenGui / unparented Folder)
+	if hui and tryParent(hui) then
+		return hui
+	end
+	-- 3) Guaranteed fallback: PlayerGui (always renders on every executor including Real)
+	if pg and tryParent(pg) then
+		return pg
+	end
+	return nil
+end
+
+function StatusHud.Create(maid, onTogglePause, onToggleRender, onStop)
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "KaiTanStatusHUD"
+	gui.Enabled = true
 	gui.ResetOnSpawn = false
 	gui.IgnoreGuiInset = true
 	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	gui.DisplayOrder = 999
+	gui.DisplayOrder = 99999
 
 	-- Full-screen Solid Black Backdrop (covers entire screen when script runs)
 	local blackBg = Instance.new("Frame")
@@ -4821,9 +4863,9 @@ function StatusHud.Create(maid, onTogglePause, onToggleRender, onStop)
 		local cam = workspace.CurrentCamera
 		if cam then
 			local vp = cam.ViewportSize
-			uiScale.Scale = math.clamp(math.min(vp.X / 860, vp.Y / 500), 1.0, 1.48)
+			uiScale.Scale = math.clamp(math.min(vp.X / 860, vp.Y / 500), 0.55, 1.48)
 		else
-			uiScale.Scale = 1.35
+			uiScale.Scale = 1.0
 		end
 	end
 	updateScale()
@@ -5076,7 +5118,7 @@ function StatusHud.Create(maid, onTogglePause, onToggleRender, onStop)
 		Session.LastRun.PotionSync = 0
 	end, maid)
 
-	gui.Parent = parent
+	attachHudGui(gui)
 	StatusHud._gui = gui
 	maid:Give(gui)
 end
