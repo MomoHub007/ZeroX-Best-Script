@@ -4791,20 +4791,21 @@ local function attachHudGui(gui)
 	end
 
 	local function tryParent(container)
-		if typeof(container) ~= "Instance" then
-			return false
-		end
-		-- Reject unparented fake folders or ScreenGui containers (a ScreenGui inside a ScreenGui will NOT render!)
-		if container:IsA("ScreenGui") then
-			return false
-		end
-		if container ~= game and not container:IsDescendantOf(game) then
-			return false
-		end
-		local ok = pcall(function()
+		local ok, attached = pcall(function()
+			if typeof(container) ~= "Instance" then
+				return false
+			end
+			-- Reject unparented fake folders or ScreenGui containers (a ScreenGui inside a ScreenGui will NOT render!)
+			if container:IsA("ScreenGui") then
+				return false
+			end
+			if container ~= game and not container:IsDescendantOf(game) then
+				return false
+			end
 			gui.Parent = container
+			return gui.Parent == container
 		end)
-		return ok and gui.Parent == container
+		return ok and attached == true
 	end
 
 	-- 1) Prefer CoreGui (renders reliably above game UIs when accessible)
