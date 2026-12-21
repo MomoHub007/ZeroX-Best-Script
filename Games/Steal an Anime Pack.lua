@@ -117,18 +117,28 @@ local DefaultConfig = {
 		AutoTrainInDungeon = true,  -- Auto spawn & run Dungeon Treadmill + Auto Boost inside dungeon
 	},
 
-	-- Auto Roll Grade & Trait for top 4 highest raw-power dungeon units (excludes Grade & Trait bonuses)
+	-- Auto Roll Grade & Trait for top 5 dungeon team units (Divinity+ -> Blessed only; below Divinity -> Blessed/Lucky)
 	AutoRoll = {
 		Enabled = true,
 		RollGrade = true,
 		RollTrait = true,
 		TopCount = 5,
 		MinGrade = "Z",             -- Stop rolling Grade at Z or higher (Z, Z+, God, Infinity, Omega, Dragon, Emperor, Demon, Sigma)
+		DivinityMinRarity = "Divinity",
+		DivinityTargetTraits = {
+			Blessed = true,
+		},
 		TargetTraits = {
 			Blessed = true,
 			Lucky = true,
 		},
 		MaxRollsPerPass = 0,        -- 0 = roll continuously until target reached or out of Gems/TraitRerolls
+	},
+
+	-- Auto Syringes (Permafrost Blue + Demonic Red via MutateMachine) for top 5 dungeon team units
+	AutoSyringe = {
+		Enabled = true,
+		TopCount = 5,
 	},
 
 	-- Auto Buy Gamepasses & 5th Dungeon Slot with Essence (4 Dungeon passes -> 5th Unit Slot -> remaining passes)
@@ -156,6 +166,13 @@ local DefaultConfig = {
 		MaxRollsPerPass = 20,
 	},
 
+	-- Auto Craft Machine (craft using fragments until owning Luffy Sun God (Gear 6), then stop)
+	AutoCraft = {
+		Enabled = true,
+		TargetUnit = "Luffy Sun God (Gear 6)",
+		MaxSpinsPerPass = 15,
+	},
+
 	-- Inventory & Protection
 	AutoLockRare = true,
 	LockMinRarity = "Mythical",
@@ -180,6 +197,8 @@ local DefaultConfig = {
 		EssencePasses = 15,
 		GoldenSeal = 3,
 		AutoSummon = 6,
+		AutoCraft = 8,
+		AutoSyringe = 8,
 	},
 
 	-- Optional Discord Webhook
@@ -383,6 +402,7 @@ function GameBridge.Init()
 			"DungeonShopConfig",
 			"RobuxShopConfig",
 			"SummonConfig",
+			"CraftMachineConfig",
 		}) do
 			GameBridge.Configs[name] = safeRequire(configs:FindFirstChild(name))
 		end
@@ -3119,7 +3139,7 @@ local function getUnitRawDungeonPower(item)
 end
 
 local function getTopRawPowerUnits(snap, count)
-	local limit = math.max(1, tonumber(count) or 4)
+	local limit = math.max(1, tonumber(count) or 5)
 	local candidates = {}
 	local seen = {}
 
@@ -3132,6 +3152,8 @@ local function getTopRawPowerUnits(snap, count)
 					table.insert(candidates, {
 						Id = item.Id,
 						Name = tostring(item.CharacterName or item.PackName or "Unit"),
+						Rarity = item.Rarity,
+						RarityRank = getRarityRank(item.Rarity),
 						Grade = item.Grade,
 						Trait = item.Trait,
 						RawPower = rawPower,
@@ -3144,7 +3166,11 @@ local function getTopRawPowerUnits(snap, count)
 	addFrom(snap.Placed)
 	addFrom(snap.Backpack)
 
+	-- Match dungeon team selection: highest Rarity first (so Divinity+ in Top 5 are always included), then highest raw power
 	table.sort(candidates, function(a, b)
+		if a.RarityRank ~= b.RarityRank then
+			return a.RarityRank > b.RarityRank
+		end
 		if a.RawPower ~= b.RawPower then
 			return a.RawPower > b.RawPower
 		end
@@ -3158,6 +3184,18 @@ local function getTopRawPowerUnits(snap, count)
 	return top
 end
 
+local function getTargetTraitsForUnit(unit, cfg)
+	local divRank = getRarityRank((type(cfg) == "table" and cfg.DivinityMinRarity) or "Divinity")
+	local uRank = (type(unit) == "table" and (unit.RarityRank or getRarityRank(unit.Rarity))) or 0
+	if divRank > 0 and uRank >= divRank then
+		if type(cfg) == "table" and type(cfg.DivinityTargetTraits) == "table" then
+			return cfg.DivinityTargetTraits
+		end
+		return { Blessed = true }
+	end
+	return (type(cfg) == "table" and type(cfg.TargetTraits) == "table") and cfg.TargetTraits or {}
+end
+
 local function hasPendingAutoRoll(snap)
 	local cfg = Config.AutoRoll
 	if not (cfg and cfg.Enabled) or game.PlaceId ~= 133151378618377 then
@@ -3166,7 +3204,7 @@ local function hasPendingAutoRoll(snap)
 	if not (cfg.RollGrade or cfg.RollTrait) then
 		return false
 	end
-	local topUnits = getTopRawPowerUnits(snap, cfg.TopCount or 4)
+	local topUnits = getTopRawPowerUnits(snap, cfg.TopCount or 5)
 	if #topUnits == 0 then
 		return false
 	end
@@ -3178,13 +3216,12 @@ local function hasPendingAutoRoll(snap)
 	local traitCost = (type(traitCfg) == "table" and tonumber(traitCfg.RollCost)) or 5
 	local gems = math.floor(tonumber(GameBridge.GetData(gradeDataKey)) or 0)
 	local rerolls = math.floor(tonumber(GameBridge.GetData(traitDataKey)) or 0)
-	local targetTraits = type(cfg.TargetTraits) == "table" and cfg.TargetTraits or {}
 
 	for _, u in ipairs(topUnits) do
 		if cfg.RollGrade and gems >= gradeCost and not hasTargetGrade(u.Grade, cfg.MinGrade) then
 			return true
 		end
-		if cfg.RollTrait and rerolls >= traitCost and not hasTargetTrait(u.Trait, targetTraits) then
+		if cfg.RollTrait and rerolls >= traitCost and not hasTargetTrait(u.Trait, getTargetTraitsForUnit(u, cfg)) then
 			return true
 		end
 	end
@@ -3209,7 +3246,7 @@ local function runAutoRoll(snap, isActiveFn)
 		return false
 	end
 
-	local topUnits = getTopRawPowerUnits(snap, cfg.TopCount or 4)
+	local topUnits = getTopRawPowerUnits(snap, cfg.TopCount or 5)
 	if #topUnits == 0 then
 		return false
 	end
@@ -3228,7 +3265,6 @@ local function runAutoRoll(snap, isActiveFn)
 	local gems = math.floor(tonumber(GameBridge.GetData(gradeDataKey)) or 0)
 	local rerolls = math.floor(tonumber(GameBridge.GetData(traitDataKey)) or 0)
 	local maxRolls = tonumber(cfg.MaxRollsPerPass) or 0 -- 0 = unlimited until target or out of currency
-	local targetTraits = type(cfg.TargetTraits) == "table" and cfg.TargetTraits or {}
 
 	local rollsDone = 0
 	local didWork = false
@@ -3238,7 +3274,7 @@ local function runAutoRoll(snap, isActiveFn)
 
 	Session.AutoRolling = true
 
-	-- Roll sequentially across the top 4 raw-power units (1 -> 2 -> 3 -> 4) until target reached or out of items
+	-- Roll sequentially across the top 5 dungeon team units (1 -> 5) until target reached or out of items
 	for idx, u in ipairs(topUnits) do
 		if not canContinueRolling() then
 			break
@@ -3269,8 +3305,9 @@ local function runAutoRoll(snap, isActiveFn)
 		end
 
 		if cfg.RollTrait then
+			local unitTargetTraits = getTargetTraitsForUnit(u, cfg)
 			local failStreak = 0
-			while canContinueRolling() and rerolls >= traitCost and not hasTargetTrait(u.Trait, targetTraits) do
+			while canContinueRolling() and rerolls >= traitCost and not hasTargetTrait(u.Trait, unitTargetTraits) do
 				Session.CurrentState = "AutoRoll"
 				Session.Detail = string.format("Trait [%d/%d] %s (%s | Rerolls:%d)", idx, #topUnits, u.Name, tostring(u.Trait or "None"), rerolls)
 				local ok, res = GameBridge.Invoke("Traits", "Roll", u.Id)
@@ -3605,6 +3642,127 @@ local function runAutoSummon(isActiveFn)
 	return didWork
 end
 
+-- 8.7465 Auto Craft Machine (spin 3 fragments until owning Luffy Sun God (Gear 6), then stop)
+local CRAFT_FRAGMENT_PRIORITY = {
+	{ Id = "SunGodFragment", Wild = false },
+	{ Id = "StarFragment", Wild = true },
+	{ Id = "BaryonFragment", Wild = false },
+	{ Id = "DarkMetalFragment", Wild = false },
+	{ Id = "BlackFlameFragment", Wild = false },
+	{ Id = "DemonSpiritFragment", Wild = false },
+}
+
+local function ownsCharacterUnit(snap, targetName)
+	if type(targetName) ~= "string" or targetName == "" then
+		return false
+	end
+	local function checkList(list)
+		if type(list) ~= "table" then
+			return false
+		end
+		for _, item in ipairs(list) do
+			if type(item) == "table" and item.Kind == "Character" and item.CharacterName == targetName then
+				return true
+			end
+		end
+		return false
+	end
+	return checkList(snap and snap.Placed) or checkList(snap and snap.Backpack)
+end
+
+local function buildCraftSlots(slotsNeeded, targetUnit)
+	local counts = {}
+	local total = 0
+	for _, f in ipairs(CRAFT_FRAGMENT_PRIORITY) do
+		local c = math.floor(tonumber(LocalPlayer:GetAttribute(f.Id .. "Count")) or 0)
+		counts[f.Id] = c
+		total += c
+	end
+	if total < slotsNeeded then
+		return nil, total
+	end
+
+	local slots = {}
+	for _, f in ipairs(CRAFT_FRAGMENT_PRIORITY) do
+		while #slots < slotsNeeded and (counts[f.Id] or 0) > 0 do
+			counts[f.Id] -= 1
+			if f.Wild then
+				table.insert(slots, { Id = f.Id, Target = targetUnit })
+			else
+				table.insert(slots, { Id = f.Id })
+			end
+		end
+		if #slots >= slotsNeeded then
+			break
+		end
+	end
+	if #slots < slotsNeeded then
+		return nil, total
+	end
+	return slots, total
+end
+
+local function runAutoCraft(snap, isActiveFn)
+	local cfg = Config.AutoCraft
+	if not (cfg and cfg.Enabled) then
+		return false
+	end
+	if not canRunCooldown("AutoCraft", Config.Cooldowns.AutoCraft or 8) then
+		return false
+	end
+
+	local targetUnit = tostring(cfg.TargetUnit or "Luffy Sun God (Gear 6)")
+	if ownsCharacterUnit(snap, targetUnit) then
+		return false
+	end
+
+	local craftCfg = GameBridge.Configs.CraftMachineConfig
+	if type(craftCfg) == "table" and type(craftCfg.IsOpen) == "function" then
+		local okOpen, isOpen = pcall(craftCfg.IsOpen)
+		if okOpen and isOpen == false then
+			return false
+		end
+	end
+
+	local slotsNeeded = (type(craftCfg) == "table" and tonumber(craftCfg.Slots)) or 3
+	local delaySec = math.max(0.85, (type(craftCfg) == "table" and tonumber(craftCfg.RateLimit)) or 0.8)
+	local maxSpins = math.max(1, tonumber(cfg.MaxSpinsPerPass) or 15)
+
+	local slots, totalFrags = buildCraftSlots(slotsNeeded, targetUnit)
+	if not slots then
+		return false
+	end
+
+	local spinsDone = 0
+	local didWork = false
+	local gotTarget = false
+
+	while isActiveFn() and slots and spinsDone < maxSpins do
+		Session.CurrentState = "AutoCraft"
+		Session.Detail = string.format("Crafting for %s (Frags: %d)", targetUnit, totalFrags)
+		local ok, res = GameBridge.Invoke("Craft", "Spin", { Slots = slots })
+		spinsDone += 1
+		if ok and type(res) == "table" and res.Success then
+			didWork = true
+			if res.Unit == targetUnit then
+				gotTarget = true
+				Session.Detail = "Crafted " .. targetUnit .. "!"
+				break
+			end
+			task.wait(delaySec)
+			slots, totalFrags = buildCraftSlots(slotsNeeded, targetUnit)
+		else
+			break
+		end
+	end
+
+	if didWork and not gotTarget and slots then
+		Session.LastRun.AutoCraft = 0
+	end
+
+	return didWork
+end
+
 -- 8.747 Auto Buy Divinity+ Units & Excess-Seal Gamepasses with Golden Seal
 local _sealDoneKeys = {}
 local _sealBlockedPassIds = {}
@@ -3891,12 +4049,15 @@ local function getUnitCombatPower(item)
 	return getUnitRawDungeonPower(item)
 end
 
-local function pickBestTowerTeam(snap)
-	local teamSize = getEffectiveTeamSize()
+local function getTopDungeonUnits(snap, count)
+	local limit = math.max(1, tonumber(count) or getEffectiveTeamSize())
 	local candidates = {}
 	local seen = {}
 
 	local function addFrom(list)
+		if type(list) ~= "table" then
+			return
+		end
 		for _, item in ipairs(list) do
 			if type(item) == "table" and type(item.Id) == "string" and item.Kind == "Character" and not seen[item.Id] then
 				seen[item.Id] = true
@@ -3904,9 +4065,13 @@ local function pickBestTowerTeam(snap)
 				if power and power > 0 then
 					table.insert(candidates, {
 						Id = item.Id,
+						Name = tostring(item.CharacterName or item.PackName or "Unit"),
+						Rarity = item.Rarity,
 						RarityRank = getRarityRank(item.Rarity),
 						Power = power,
 						Weight = tonumber(item.Weight) or 0,
+						Mutation = item.Mutation,
+						Mutation2 = item.Mutation2,
 					})
 				end
 			end
@@ -3930,9 +4095,173 @@ local function pickBestTowerTeam(snap)
 		return a.Id < b.Id
 	end)
 
+	local top = {}
+	for i = 1, math.min(limit, #candidates) do
+		table.insert(top, candidates[i])
+	end
+	return top
+end
+
+-- 8.751 Auto Syringes (Permafrost Blue + Demonic Red via MutateMachine) for Top 5 Dungeon Team units
+local function runAutoSyringe(snap, isActiveFn)
+	local cfg = Config.AutoSyringe
+	if not (cfg and cfg.Enabled) or game.PlaceId ~= 133151378618377 then
+		return false
+	end
+	if not canRunCooldown("AutoSyringe", Config.Cooldowns.AutoSyringe or 8) then
+		return false
+	end
+
+	local blueCount = math.floor(tonumber(LocalPlayer:GetAttribute("PermafrostSyringeCount")) or 0)
+	local redCount = math.floor(tonumber(LocalPlayer:GetAttribute("DemonicSyringeCount")) or 0)
+	local machineCount = math.floor(tonumber(LocalPlayer:GetAttribute("MutateMachineCount")) or 0)
+	if blueCount <= 0 and machineCount <= 0 then
+		return false
+	end
+
+	local topUnits = getTopDungeonUnits(snap, cfg.TopCount or 5)
+	if #topUnits == 0 then
+		return false
+	end
+
+	local didWork = false
+
+	-- 1) Blue Syringe (PermafrostSyringe): inject directly onto Top 5 units that do not yet have Permafrost
+	if blueCount > 0 then
+		for idx, u in ipairs(topUnits) do
+			if not isActiveFn() or blueCount <= 0 then
+				break
+			end
+			local hasBlue = (u.Mutation == "Permafrost" or u.Mutation2 == "Permafrost")
+			if not hasBlue then
+				Session.CurrentState = "AutoSyringe"
+				Session.Detail = string.format("Blue Syringe [%d/%d] -> %s", idx, #topUnits, u.Name)
+				local ok, res = GameBridge.Invoke("Items", "UseSyringe", {
+					Id = "PermafrostSyringe",
+					Target = u.Id,
+				})
+				if ok and type(res) == "table" and res.Success then
+					u.Mutation = "Permafrost"
+					didWork = true
+					task.wait(0.35)
+					blueCount = math.floor(tonumber(LocalPlayer:GetAttribute("PermafrostSyringeCount")) or math.max(0, blueCount - 1))
+				else
+					break
+				end
+			end
+		end
+	end
+
+	-- 2) Red Syringe (DemonicSyringe) + MutateMachine:
+	-- Only fuse onto Top 5 units that ALREADY have Permafrost and do NOT have a 2nd mutation yet.
+	-- Fodder MUST be in Backpack, NOT in Top 5, and strictly below Divinity rarity.
+	if machineCount > 0 then
+		local topSet = {}
+		for _, u in ipairs(topUnits) do
+			topSet[u.Id] = true
+		end
+		local divRank = getRarityRank("Divinity")
+		local charCfg = GameBridge.Configs.CharacterConfig
+		local noSecondMut = (type(charCfg) == "table" and type(charCfg.NoSecondMutation) == "table") and charCfg.NoSecondMutation or {}
+		local usedFodder = {}
+
+		local function pickWeakestFodder(requireDemonic)
+			local best = nil
+			for _, item in ipairs(snap.Backpack) do
+				if type(item) == "table" and type(item.Id) == "string" and item.Kind == "Character"
+					and not topSet[item.Id] and not usedFodder[item.Id] then
+					local rank = getRarityRank(item.Rarity)
+					if rank < divRank then
+						local matches = (not requireDemonic) or (item.Mutation == "Demonic")
+						if matches then
+							local weight = tonumber(item.Weight) or 0
+							if not best
+								or rank < best.Rank
+								or (rank == best.Rank and weight < best.Weight)
+								or (rank == best.Rank and weight == best.Weight and item.Id < best.Id) then
+								best = {
+									Id = item.Id,
+									Name = tostring(item.CharacterName or "Unit"),
+									Rank = rank,
+									Weight = weight,
+									Locked = item.Locked == true,
+									Mutation = item.Mutation,
+								}
+							end
+						end
+					end
+				end
+			end
+			return best
+		end
+
+		for idx, u in ipairs(topUnits) do
+			if not isActiveFn() or machineCount <= 0 then
+				break
+			end
+			local hasPermafrost = (u.Mutation == "Permafrost")
+			local hasSecond = (type(u.Mutation2) == "string" and u.Mutation2 ~= "")
+			local alreadyDemonic = (u.Mutation == "Demonic" or u.Mutation2 == "Demonic")
+			if hasPermafrost and not hasSecond and not alreadyDemonic and not noSecondMut[u.Name] then
+				-- Prefer an existing Demonic fodder in Backpack (< Divinity, not Top 5) before spending a Red Syringe
+				local fodder = pickWeakestFodder(true)
+				if not fodder and redCount > 0 then
+					local rawFodder = pickWeakestFodder(false)
+					if rawFodder then
+						if rawFodder.Locked then
+							GameBridge.Invoke("Economy", "SetLocked", { Ids = { rawFodder.Id }, On = false })
+							task.wait(0.2)
+						end
+						Session.CurrentState = "AutoSyringe"
+						Session.Detail = string.format("Red Syringe -> fodder %s (for %s)", rawFodder.Name, u.Name)
+						local okRed, resRed = GameBridge.Invoke("Items", "UseSyringe", {
+							Id = "DemonicSyringe",
+							Target = rawFodder.Id,
+						})
+						if okRed and type(resRed) == "table" and resRed.Success then
+							rawFodder.Mutation = "Demonic"
+							fodder = rawFodder
+							didWork = true
+							task.wait(0.35)
+							redCount = math.floor(tonumber(LocalPlayer:GetAttribute("DemonicSyringeCount")) or math.max(0, redCount - 1))
+						end
+					end
+				end
+
+				if fodder then
+					if fodder.Locked then
+						GameBridge.Invoke("Economy", "SetLocked", { Ids = { fodder.Id }, On = false })
+						task.wait(0.2)
+					end
+					Session.CurrentState = "AutoSyringe"
+					Session.Detail = string.format("MutateMachine [%d/%d] %s + Demonic", idx, #topUnits, u.Name)
+					local okFuse, resFuse = GameBridge.Invoke("Items", "UseFusion", {
+						Id = "MutateMachine",
+						Target = u.Id,
+						Source = fodder.Id,
+					})
+					if okFuse and type(resFuse) == "table" and resFuse.Success then
+						u.Mutation2 = "Demonic"
+						usedFodder[fodder.Id] = true
+						didWork = true
+						task.wait(0.45)
+						machineCount = math.floor(tonumber(LocalPlayer:GetAttribute("MutateMachineCount")) or math.max(0, machineCount - 1))
+					else
+						break
+					end
+				end
+			end
+		end
+	end
+
+	return didWork
+end
+
+local function pickBestTowerTeam(snap)
+	local topUnits = getTopDungeonUnits(snap, getEffectiveTeamSize())
 	local ids = {}
-	for i = 1, math.min(teamSize, #candidates) do
-		table.insert(ids, candidates[i].Id)
+	for _, u in ipairs(topUnits) do
+		table.insert(ids, u.Id)
 	end
 
 	if #ids == 0 then
@@ -5177,6 +5506,7 @@ local function start()
 					runAutoBuyEssencePasses(isDungeonActive)
 					runAutoBuyGoldenSeal(isDungeonActive)
 					runAutoSummon(isDungeonActive)
+					runAutoCraft(snap, isDungeonActive)
 
 					local df = workspace:FindFirstChild("DungeonFighters")
 					local enemyCount = (df and df:FindFirstChild("Enemies")) and #df.Enemies:GetChildren() or 0
@@ -5277,8 +5607,13 @@ local function start()
 				-- 4. Upgrades & Rebirth
 				runUpgradesAndRebirth(snap)
 
-				-- 4.2 Auto Roll Grade & Trait for top 4 raw-power dungeon units (runs until target or out of items)
+				-- 4.2 Auto Roll Grade & Trait for top 5 dungeon team units (runs until target or out of items)
 				if runAutoRoll(snap, isActive) then
+					snap = GameBridge.GetSnapshot()
+				end
+
+				-- 4.25 Auto Syringes (Permafrost Blue + Demonic Red via MutateMachine) for top 5 dungeon team units
+				if runAutoSyringe(snap, isActive) then
 					snap = GameBridge.GetSnapshot()
 				end
 
@@ -5290,6 +5625,9 @@ local function start()
 
 				-- 4.4 Auto Summon Star Shards (x10 Normal when >= 50, until depleted)
 				runAutoSummon(isActive)
+
+				-- 4.45 Auto Craft Machine until owning Luffy Sun God (Gear 6)
+				runAutoCraft(snap, isActive)
 
 				-- 4.5 Auto Open Owned Christmas Gifts
 				runChristmasOpenGifts()
