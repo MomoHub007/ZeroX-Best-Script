@@ -108,7 +108,8 @@ local DefaultConfig = {
 		Mode = "Hybrid",            -- "Hybrid" (farm between dungeons) or "DungeonOnly"
 		MinSpeed = 50e9,            -- Minimum Speed required before entering Dungeon (50B)
 		IntervalMinutes = 5,        -- Delay 5 minutes after finishing a dungeon before running the next one
-		Rotation = { "Infinity Castle", "Valley Of The End" },
+		Rotation = { "Valley Of The End", "Ghoul's Playground", "Infinite Train" },
+		RaidHighestDifficulty = true, -- Auto-select highest unlocked Raid difficulty (Nightmare -> Hard -> Normal)
 		ExitAtFloor = 0,            -- 0 = fight until finished/defeated, >0 = exit at this floor
 		MaxRunSeconds = 240,        -- Safety time cap per dungeon run
 		AutoBestTeam = true,        -- Automatically select top 4 units
@@ -250,6 +251,7 @@ local RarityRank = {
 	Supreme = 17,
 	Divinity = 18,
 	["Above All"] = 19,
+	Boundless = 20,
 }
 
 -- ============================================================================
@@ -403,6 +405,8 @@ function GameBridge.Init()
 			"RobuxShopConfig",
 			"SummonConfig",
 			"CraftMachineConfig",
+			"RaidMenuConfig",
+			"RaidModes",
 		}) do
 			GameBridge.Configs[name] = safeRequire(configs:FindFirstChild(name))
 		end
@@ -3069,6 +3073,8 @@ local DUNGEON_NO_TEAM_STAGES = {
 	DungeonPack = true,
 	InfinityCastle = true,
 	ValleyOfTheEnd = true,
+	GhoulsPlayground = true,
+	InfiniteTrain = true,
 }
 
 local function isUnitDungeonPlayable(item)
@@ -4326,9 +4332,120 @@ local function getDungeonRotation()
 		table.sort(list)
 	end
 	if #list == 0 then
-		list = { "Infinity Castle", "Valley Of The End" }
+		list = { "Valley Of The End", "Ghoul's Playground", "Infinite Train" }
 	end
 	return list
+end
+
+local function getHighestUnlockedRaidParty(baseRaidName)
+	local raidCfg = GameBridge.Configs.RaidMenuConfig
+	local raidModes = GameBridge.Configs.RaidModes
+	local raidDef = nil
+	if type(raidCfg) == "table" then
+		if type(raidCfg.Get) == "function" then
+			local okGet, res = pcall(raidCfg.Get, baseRaidName)
+			if okGet and type(res) == "table" then
+				raidDef = res
+			end
+		end
+		if not raidDef and type(raidCfg.Raids) == "table" then
+			raidDef = raidCfg.Raids[1]
+		end
+	end
+
+	local raidName = (type(raidDef) == "table" and type(raidDef.Name) == "string") and raidDef.Name or baseRaidName
+	local saveKey = (type(raidDef) == "table" and type(raidDef.SaveKey) == "string") and raidDef.SaveKey or "ValleyTower"
+	local saveData = GameBridge.GetData(saveKey)
+
+	if type(raidModes) == "table" and type(raidModes.List) == "table" and #raidModes.List > 0 then
+		for i = #raidModes.List, 1, -1 do
+			local mode = raidModes.List[i]
+			if type(mode) == "table" and type(mode.Name) == "string" then
+				local locked = nil
+				if type(raidModes.Locked) == "function" then
+					local okLock, lockRes = pcall(raidModes.Locked, saveData, mode.Name)
+					if okLock then
+						locked = lockRes
+					end
+				end
+				if locked == nil then
+					if type(raidModes.Party) == "function" then
+						local okParty, partyName = pcall(raidModes.Party, raidName, mode.Name)
+						if okParty and type(partyName) == "string" and partyName ~= "" then
+							return partyName
+						end
+					end
+					if i == 1 or mode.Name == "Normal" then
+						return raidName
+					end
+					return raidName .. " (" .. mode.Name .. ")"
+				end
+			end
+		end
+	end
+
+	-- Fallback when RaidModes module is unavailable
+	if type(saveData) == "table" then
+		local hardClears = math.max(tonumber(saveData.RaidClearsHard) or 0, saveData.RaidBestHard ~= nil and 1 or 0)
+		if hardClears >= 10 then
+			return raidName .. " (Nightmare)"
+		end
+		local normalClears = math.max(tonumber(saveData.RaidClears) or 0, saveData.RaidBest ~= nil and 1 or 0)
+		if normalClears >= 3 then
+			return raidName .. " (Hard)"
+		end
+	end
+	return raidName
+end
+
+local function resolveDungeonPartyName(rawName)
+	if type(rawName) ~= "string" or rawName == "" then
+		return "Valley Of The End"
+	end
+	local lower = rawName:lower()
+	if lower == "valley" or lower == "valey" or lower == "valley of the end" then
+		return "Valley Of The End"
+	end
+	if lower == "ghoul" or lower == "ghouls playground" or lower == "ghoul's playground" then
+		return "Ghoul's Playground"
+	end
+
+	local cfg = Config.AutoDungeon
+	local raidCfg = GameBridge.Configs.RaidMenuConfig
+	local isRaidAlias = (lower == "raid" or lower == "infinite train" or lower:sub(1, 14) == "infinite train")
+	if not isRaidAlias and type(raidCfg) == "table" and type(raidCfg.Get) == "function" then
+		local okGet, res = pcall(raidCfg.Get, rawName)
+		if okGet and type(res) == "table" then
+			isRaidAlias = true
+		end
+	end
+
+	if isRaidAlias then
+		local baseName = (lower == "raid") and "Infinite Train" or rawName
+		if type(GameBridge.Configs.RaidModes) == "table" and type(GameBridge.Configs.RaidModes.Bare) == "function" then
+			local okBare, bare = pcall(GameBridge.Configs.RaidModes.Bare, baseName)
+			if okBare and type(bare) == "string" and bare ~= "" then
+				baseName = bare
+			end
+		end
+		if cfg.RaidHighestDifficulty ~= false then
+			return getHighestUnlockedRaidParty(baseName)
+		end
+		-- If a specific mode was requested, verify it is unlocked; otherwise fall back to highest unlocked
+		if type(raidCfg) == "table" and type(raidCfg.Get) == "function" and type(raidCfg.Locked) == "function" then
+			local okGet, raidDef = pcall(raidCfg.Get, rawName)
+			if okGet and type(raidDef) == "table" then
+				local saveData = GameBridge.GetData(raidDef.SaveKey or "ValleyTower")
+				local okLock, locked = pcall(raidCfg.Locked, saveData, rawName)
+				if okLock and locked ~= nil then
+					return getHighestUnlockedRaidParty(raidDef.Name or baseName)
+				end
+			end
+		end
+		return baseName
+	end
+
+	return rawName
 end
 
 local function isInDungeonArena()
@@ -4409,7 +4526,8 @@ local function runDungeon(snap, isActiveFn)
 	-- Try opening the current dungeon in rotation; if locked/unavailable, advance to the next one
 	for _ = 1, #rotation do
 		local idx = ((Session.Dungeon.RotationIndex - 1) % #rotation) + 1
-		local name = rotation[idx]
+		local rawName = rotation[idx]
+		local name = resolveDungeonPartyName(rawName)
 		Session.Dungeon.RotationIndex = (idx % #rotation) + 1
 
 		Session.CurrentState = "Dungeon"
@@ -5287,7 +5405,8 @@ function StatusHud.Refresh(snap)
 
 	-- Dungeon countdown & Potions/Gifts summary
 	local rot = getDungeonRotation()
-	local nextName = rot[((Session.Dungeon.RotationIndex - 1) % #rot) + 1] or "Valley Of The End"
+	local nextRaw = rot[((Session.Dungeon.RotationIndex - 1) % #rot) + 1] or "Valley Of The End"
+	local nextName = resolveDungeonPartyName(nextRaw)
 	R.DungeonNext.Text = "Next : " .. nextName
 	local minDungeonSpeed = tonumber(Config.AutoDungeon.MinSpeed) or 0
 	if game.PlaceId ~= 133151378618377 then
