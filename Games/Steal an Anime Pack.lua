@@ -212,7 +212,30 @@ local DefaultConfig = {
 	},
 }
 
+local function isArrayTable(t)
+	if type(t) ~= "table" then
+		return false
+	end
+	local count = 0
+	for k in pairs(t) do
+		if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+			return false
+		end
+		count += 1
+	end
+	return count > 0 and count == #t
+end
+
 local function deepMerge(defaults, overrides)
+	if isArrayTable(defaults) then
+		local src = type(overrides) == "table" and overrides or defaults
+		local arr = {}
+		for i = 1, #src do
+			arr[i] = src[i]
+		end
+		return arr
+	end
+
 	local out = {}
 	for k, v in pairs(defaults) do
 		if type(v) == "table" then
@@ -222,6 +245,17 @@ local function deepMerge(defaults, overrides)
 				out[k] = overrides[k]
 			else
 				out[k] = v
+			end
+		end
+	end
+	if type(overrides) == "table" then
+		for k, v in pairs(overrides) do
+			if out[k] == nil then
+				if type(v) == "table" then
+					out[k] = deepMerge({}, v)
+				else
+					out[k] = v
+				end
 			end
 		end
 	end
