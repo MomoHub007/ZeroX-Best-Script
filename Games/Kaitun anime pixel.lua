@@ -21,7 +21,6 @@
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local MarketplaceService = game:GetService("MarketplaceService")
 	local HttpService = game:GetService("HttpService")
-	local TeleportService = game:GetService("TeleportService")
 	local UserInputService = game:GetService("UserInputService")
 	local okCoreSvc, CoreGuiSvc = pcall(game.GetService, game, "CoreGui")
 	local CoreGui: Instance? = okCoreSvc and CoreGuiSvc or nil
@@ -262,7 +261,6 @@
 	local TutorialUI = requireChild(ClientFolder, "TutorialUI", 5, false)
 	local BossRush = safeRequireAny(SharedFolder, { "BossRush" }, 2)
 	local Pixelmas = safeRequireAny(SharedFolder, { "Pixelmas" }, 2)
-	local TradeItems = safeRequireAny(SharedFolder, { "TradeItems" }, 2)
 	local ServerClock = safeRequireAny(SharedFolder, { "ServerClock" }, 2)
 	local Ramen = safeRequireAny(SharedFolder, { "Ramen" }, 2)
 	local BossRushUI = safeRequireAny(ClientFolder, { "BossRushUI" }, 2)
@@ -721,6 +719,36 @@
 			actionCooldown = 2.0,
 			failureCooldown = 15,
 		},
+		AutoTrade = {
+			enabled = false,
+			-- "sender" = alt sends items to targetUsername | "receiver" = main publishes server JobId & auto-accepts trades
+			role = "sender",
+			-- Exact Roblox Username of the main/receiver account (case-insensitive)
+			targetUsername = "",
+			-- Optional whitelist of alt usernames for receiver (empty = accept any sender)
+			allowedSenders = {},
+			-- Cloudflare Worker base URL for cross-server rendezvous beacon
+			beaconBaseUrl = "https://zerox-loader.zeroxscripthub.workers.dev",
+			-- Receiver heartbeat interval in seconds (Worker KV TTL = 150s)
+			beaconInterval = 45,
+			-- Cooldown between sender cross-server lookup / teleport attempts (seconds)
+			teleportCooldown = 25,
+			-- Cooldown between same-server trade ask retries (seconds)
+			askCooldown = 8,
+			-- Maximum distinct items/stacks added per trade session
+			maxItemsPerTrade = 12,
+			-- Separate toggles for all 4 tradeable categories
+			categories = {
+				chars = true,  -- Tradeable fighter duplicates (Secret / Divine / Limited)
+				gear = true,   -- Unlocked, unworn tradeable gear
+				pets = true,   -- Unlocked, unequipped tradeable pets
+				eggs = true,   -- Tradeable eggs / stacks (excluding bound/blocked)
+			},
+			-- Safety filters
+			protectLocked = true,
+			protectShinyPets = false,
+			minGearRarity = 4, -- 4=Legendary, 5=Mythic, 6=Limited, 7=Secret, 8=Divine
+		},
 		HUD = {
 			enabled = true,
 			blackout = false,
@@ -739,27 +767,6 @@
 			-- Lock client FPS cap via setfpscap on PC/Android (0 or nil = disabled; automatically skipped on iOS to avoid Delta iOS crashes)
 			lockFps = 20,
 			allowIOSFpsCap = false,
-		},
-		AutoTrade = {
-			enabled = false,
-			-- "sender" = alt account that finds & trades items to targetUsername
-			-- "receiver" = main account that beacons its server & auto-accepts incoming trades
-			role = "sender",
-			targetUsername = "",
-			-- Optional whitelist for receiver (empty = accept from anyone)
-			allowedSenders = {},
-			-- Independent category toggles (all 4 categories)
-			sendChars = true,
-			sendGear = false,
-			sendPets = false,
-			sendEggs = true,
-			-- Minimum gear rarity to trade (4=Legendary, 5=Mythic, 6=Limited/Secret)
-			minGearRarity = 4,
-			protectShinyPets = true,
-			beaconUrl = "https://zerox-loader.zeroxscripthub.workers.dev",
-			beaconInterval = 45,
-			tradeInterval = 5,
-			teleportCooldown = 25,
 		},
 	}
 
@@ -4607,14 +4614,15 @@
 			end
 			local row = Instance.new("TextLabel")
 			row.LayoutOrder = logSeq
-			row.Size = UDim2.new(1, -6, 0, 16)
+			row.Size = UDim2.new(1, -6, 0, 0)
+			row.AutomaticSize = Enum.AutomaticSize.Y
 			row.BackgroundTransparency = 1
 			row.Font = Enum.Font.Code
 			row.TextSize = 11
-			row.TextWrapped = false
-			row.TextTruncate = Enum.TextTruncate.AtEnd
+			row.TextWrapped = true
+			row.TextTruncate = Enum.TextTruncate.None
 			row.TextXAlignment = Enum.TextXAlignment.Left
-			row.TextYAlignment = Enum.TextYAlignment.Center
+			row.TextYAlignment = Enum.TextYAlignment.Top
 			row.TextColor3 = col
 			row.Text = ("[%s] %s"):format(entry.ts, entry.msg)
 			row.ZIndex = 47
@@ -5916,6 +5924,452 @@
 		return false
 	end
 
+	local AutoTrade = {
+		inTrade = false,
+		session = nil :: { [string]: any }?,
+		incoming = {} :: { [number]: { name: string, expires: number } },
+		lastBeaconAt = 0,
+		lastFindAt = 0,
+		lastAskAt = 0,
+		lastAddAt = 0,
+		lastReadyAt = 0,
+		tradeOpenedAt = 0,
+		beaconBusy = false,
+		findBusy = false,
+		tradeItemsMod = nil :: any,
+		tradeItemsChecked = false,
+		tpSvc = nil :: any,
+	}
+
+	function AutoTrade.normName(s: any): string
+		return string.lower(tostring(s or "")):gsub("^%s+", ""):gsub("%s+$", "")
+	end
+
+	function AutoTrade.getTradeItems(): any
+		if not AutoTrade.tradeItemsChecked then
+			AutoTrade.tradeItemsChecked = true
+			AutoTrade.tradeItemsMod = safeRequireAny(SharedFolder, { "TradeItems" }, 2)
+		end
+		return AutoTrade.tradeItemsMod
+	end
+
+	function AutoTrade.getTeleportService(): any
+		if not AutoTrade.tpSvc then
+			local ok, svc = pcall(game.GetService, game, "TeleportService")
+			if ok and svc then
+				AutoTrade.tpSvc = svc
+			end
+		end
+		return AutoTrade.tpSvc
+	end
+
+	function AutoTrade.getScriptKey(): string
+		if type(env.SCRIPT_KEY) == "string" and env.SCRIPT_KEY ~= "" then
+			return env.SCRIPT_KEY
+		end
+		return ""
+	end
+
+	function AutoTrade.isAllowedSender(name: string): boolean
+		local cfg = Config.AutoTrade
+		local list = type(cfg) == "table" and cfg.allowedSenders or nil
+		if type(list) ~= "table" or #list == 0 then
+			return true
+		end
+		local target = AutoTrade.normName(name)
+		for _, allowed in ipairs(list) do
+			if AutoTrade.normName(allowed) == target then
+				return true
+			end
+		end
+		return false
+	end
+
+	function AutoTrade.Attach(m: any)
+		local re = getEvent("TradeEv")
+		if not re then
+			return
+		end
+		m:Give(re.OnClientEvent:Connect(function(kind: string, payload: any)
+			if kind == "request" and type(payload) == "table" then
+				local fromId = tonumber(payload.fromId)
+				if fromId then
+					AutoTrade.incoming[fromId] = {
+						name = tostring(payload.from or ""),
+						expires = os.clock() + (tonumber(payload.time) or 30),
+					}
+				end
+			elseif kind == "open" and type(payload) == "table" then
+				AutoTrade.inTrade = true
+				AutoTrade.session = payload
+				AutoTrade.tradeOpenedAt = os.clock()
+				AutoTrade.lastAddAt = 0
+				AutoTrade.lastReadyAt = 0
+				UILog.push("INFO", "[AutoTrade] Trade window opened")
+			elseif kind == "update" and type(payload) == "table" then
+				AutoTrade.inTrade = true
+				AutoTrade.session = payload
+			elseif kind == "done" then
+				AutoTrade.inTrade = false
+				AutoTrade.session = nil
+				UILog.push("OK", "[AutoTrade] Trade completed!")
+			elseif kind == "closed" or kind == "failed" or kind == "declined" then
+				AutoTrade.inTrade = false
+				AutoTrade.session = nil
+				local msg = (type(payload) == "table" and (payload.msg or payload.by)) and tostring(payload.msg or payload.by) or kind
+				UILog.push("WARN", "[AutoTrade] Trade ended (" .. kind .. "): " .. msg)
+			end
+		end))
+	end
+
+	function AutoTrade.collectSendable(data: { [string]: any }, session: { [string]: any }?): ({ { kind: string, key: string, count: number? } }, number)
+		local cfg = Config.AutoTrade
+		local cats = type(cfg.categories) == "table" and cfg.categories or {}
+		local protectLocked = cfg.protectLocked ~= false
+		local protectShiny = cfg.protectShinyPets == true
+		local minGearR = tonumber(cfg.minGearRarity) or 4
+		local ti = AutoTrade.getTradeItems()
+
+		local you = (type(session) == "table" and type(session.you) == "table") and session.you or {}
+		local inOffer: { [string]: boolean } = {}
+		local eggsInOffer: { [string]: number } = {}
+		local offeredCount = 0
+
+		for _, v in ipairs(type(you.gear) == "table" and you.gear or {}) do
+			if type(v) == "table" and type(v.id) == "string" then
+				inOffer["gear:" .. v.id] = true
+				offeredCount += 1
+			end
+		end
+		for _, v in ipairs(type(you.pets) == "table" and you.pets or {}) do
+			if type(v) == "table" and type(v.id) == "string" then
+				inOffer["pet:" .. v.id] = true
+				offeredCount += 1
+			end
+		end
+		for _, v in ipairs(type(you.chars) == "table" and you.chars or {}) do
+			if type(v) == "string" then
+				inOffer["char:" .. v] = true
+				offeredCount += 1
+			end
+		end
+		for _, v in ipairs(type(you.eggs) == "table" and you.eggs or {}) do
+			if type(v) == "table" and type(v.k) == "string" then
+				eggsInOffer[v.k] = (eggsInOffer[v.k] or 0) + (tonumber(v.n) or 0)
+				offeredCount += 1
+			end
+		end
+
+		local items: { { kind: string, key: string, count: number? } } = {}
+
+		-- 1. Chars (fighter duplicates: owned[charKey] >= 1 and Defs.CharTradeable)
+		if cats.chars == true and type(data.owned) == "table" and type(Defs.Chars) == "table" and type(Defs.CharTradeable) == "function" then
+			for charKey, cnt in pairs(data.owned) do
+				if type(charKey) == "string"
+					and (tonumber(cnt) or 0) >= 1
+					and Defs.Chars[charKey] ~= nil
+					and not inOffer["char:" .. charKey]
+				then
+					local okT, canT = pcall(Defs.CharTradeable, charKey)
+					if okT and canT == true then
+						table.insert(items, { kind = "char", key = charKey })
+					end
+				end
+			end
+		end
+
+		-- 2. Gear (unworn, unlocked, not smithPending, Meta.GearTradeable, not TradeItems.IsGearBlocked)
+		if cats.gear == true and type(data.gear) == "table" and type(Meta.GearTradeable) == "function" then
+			local smithId = (type(data.smithPending) == "table" and type(data.smithPending.id) == "string") and data.smithPending.id or nil
+			for gid, gObj in pairs(data.gear) do
+				if type(gid) == "string"
+					and type(gObj) == "table"
+					and not inOffer["gear:" .. gid]
+					and gid ~= smithId
+					and (not protectLocked or gObj.lk ~= true)
+					and (tonumber(gObj.r) or 0) >= minGearR
+				then
+					local worn = false
+					if type(Meta.Wearer) == "function" then
+						local okW, w = pcall(Meta.Wearer, data, gid)
+						worn = okW and w ~= nil
+					end
+					if not worn then
+						local okT, canT = pcall(Meta.GearTradeable, gObj)
+						local blocked = false
+						if ti and type(ti.IsGearBlocked) == "function" then
+							local okB, b = pcall(ti.IsGearBlocked, gObj)
+							blocked = okB and b == true
+						end
+						if okT and canT == true and not blocked then
+							table.insert(items, { kind = "gear", key = gid })
+						end
+					end
+				end
+			end
+		end
+
+		-- 3. Pets (unequipped, unlocked, optional shiny protection, not TradeItems.IsPetBlocked)
+		if cats.pets == true and type(data.petBag) == "table" and type(Pets.Def) == "function" then
+			local eqPetId = type(data.petId) == "string" and data.petId or ""
+			for pid, pObj in pairs(data.petBag) do
+				if type(pid) == "string"
+					and type(pObj) == "table"
+					and pid ~= eqPetId
+					and not inOffer["pet:" .. pid]
+					and (not protectLocked or pObj.lk ~= true)
+					and (not protectShiny or pObj.sh == nil)
+				then
+					local okD, pDef = pcall(Pets.Def, pObj.k)
+					local blocked = false
+					if ti and type(ti.IsPetBlocked) == "function" then
+						local okB, b = pcall(ti.IsPetBlocked, pObj)
+						blocked = okB and b == true
+					end
+					if okD and pDef ~= nil and not blocked then
+						table.insert(items, { kind = "pet", key = pid })
+					end
+				end
+			end
+		end
+
+		-- 4. Eggs / Stacks (Pets.Stacks: not bound, not blocked, winter_egg requires paidOk, random pass requires canTradeVouchers)
+		if cats.eggs == true and type(Pets.Stacks) == "table" and type(Pets.Eggs) == "function" then
+			local canVouchers = type(session) == "table" and session.canTradeVouchers == true
+			for _, st in ipairs(Pets.Stacks) do
+				if type(st) == "table" and type(st.key) == "string" and not st.bound then
+					local blocked = false
+					if ti and type(ti.IsStackBlocked) == "function" then
+						local okB, b = pcall(ti.IsStackBlocked, st.key)
+						blocked = okB and b == true
+					end
+					local isRandPass = false
+					if type(Defs.IsRandomPass) == "function" then
+						local okRP, rp = pcall(Defs.IsRandomPass, st.pass)
+						isRandPass = okRP and rp == true
+					end
+					local allowed = (not blocked)
+						and (st.key ~= "winter_egg" or data.paidOk == true)
+						and (not isRandPass or canVouchers)
+					if allowed then
+						local okE, have = pcall(Pets.Eggs, data, st.key)
+						local rem = (okE and tonumber(have) or 0) - (eggsInOffer[st.key] or 0)
+						if rem > 0 then
+							table.insert(items, { kind = "egg", key = st.key, count = rem })
+						end
+					end
+				end
+			end
+		end
+
+		return items, offeredCount
+	end
+
+	function AutoTrade.publishBeacon()
+		if AutoTrade.beaconBusy then
+			return
+		end
+		local key = AutoTrade.getScriptKey()
+		local base = tostring(Config.AutoTrade.beaconBaseUrl or "")
+		if key == "" or base == "" or game.JobId == "" then
+			return
+		end
+		AutoTrade.beaconBusy = true
+		AutoTrade.lastBeaconAt = os.clock()
+		local url = ("%s/trade/beacon?key=%s&user=%s&uid=%d&place=%d&job=%s"):format(
+			base:gsub("/+$", ""),
+			HttpService:UrlEncode(key),
+			HttpService:UrlEncode(LocalPlayer.Name),
+			LocalPlayer.UserId,
+			game.PlaceId,
+			HttpService:UrlEncode(game.JobId)
+		)
+		task.spawn(function()
+			local ok, body = pcall(function()
+				return game:HttpGet(url)
+			end)
+			AutoTrade.beaconBusy = false
+			if not ok or type(body) ~= "string" then
+				logWarn("[AutoTrade] Beacon update failed: " .. tostring(body))
+			end
+		end)
+	end
+
+	function AutoTrade.findAndHop(targetName: string)
+		if AutoTrade.findBusy then
+			return
+		end
+		local key = AutoTrade.getScriptKey()
+		local base = tostring(Config.AutoTrade.beaconBaseUrl or "")
+		if key == "" or base == "" then
+			return
+		end
+		AutoTrade.findBusy = true
+		AutoTrade.lastFindAt = os.clock()
+		local url = ("%s/trade/find?key=%s&user=%s"):format(
+			base:gsub("/+$", ""),
+			HttpService:UrlEncode(key),
+			HttpService:UrlEncode(targetName)
+		)
+		task.spawn(function()
+			local ok, body = pcall(function()
+				return game:HttpGet(url)
+			end)
+			AutoTrade.findBusy = false
+			if not ok or type(body) ~= "string" or body == "" then
+				return
+			end
+			local okDec, res = pcall(HttpService.JSONDecode, HttpService, body)
+			if not okDec or type(res) ~= "table" or res.ok ~= true then
+				return
+			end
+			local jobId = type(res.job) == "string" and res.job or ""
+			local placeId = tonumber(res.place) or game.PlaceId
+			if jobId == "" or jobId == game.JobId then
+				return
+			end
+			local tpSvc = AutoTrade.getTeleportService()
+			if not tpSvc then
+				return
+			end
+			UILog.push("OK", ("[AutoTrade] Found %s in server %s — hopping..."):format(tostring(res.user or targetName), string.sub(jobId, 1, 8)))
+			local okTp, errTp = pcall(function()
+				tpSvc:TeleportToPlaceInstance(placeId, jobId, LocalPlayer)
+			end)
+			if not okTp then
+				logWarn("[AutoTrade] Teleport failed: " .. tostring(errTp))
+			end
+		end)
+	end
+
+	function AutoTrade.Step(data: { [string]: any }): boolean
+		local cfg = Config.AutoTrade
+		if type(cfg) ~= "table" or cfg.enabled ~= true then
+			return false
+		end
+		if data.tradeOk == false then
+			return false
+		end
+		if type(data.verify) == "table" and data.verify.Trade then
+			return false
+		end
+		local ti = AutoTrade.getTradeItems()
+		if ti and type(ti.Enabled) == "table" and type(ti.Enabled.Get) == "function" then
+			local okEn, en = pcall(function()
+				return ti.Enabled:Get()
+			end)
+			if okEn and en == false then
+				return false
+			end
+		end
+
+		local now = os.clock()
+		local role = string.lower(tostring(cfg.role or "sender"))
+
+		if role == "receiver" then
+			local beaconInt = math.max(15, tonumber(cfg.beaconInterval) or 45)
+			if now - AutoTrade.lastBeaconAt >= beaconInt then
+				AutoTrade.publishBeacon()
+			end
+
+			if AutoTrade.inTrade and type(AutoTrade.session) == "table" then
+				GameState.status.state = "AutoTrade"
+				GameState.status.action = "Receiver: in trade session..."
+				HUD.Refresh(data, paused)
+				if AutoTrade.session.themReady == true and AutoTrade.session.youReady ~= true and (now - AutoTrade.lastReadyAt >= 1.5) then
+					AutoTrade.lastReadyAt = now
+					GameBridge.Invoke("Trade", "ready", true)
+				end
+				return true
+			end
+
+			for fromId, req in pairs(AutoTrade.incoming) do
+				if now >= req.expires then
+					AutoTrade.incoming[fromId] = nil
+				elseif AutoTrade.isAllowedSender(req.name) then
+					AutoTrade.incoming[fromId] = nil
+					GameState.status.state = "AutoTrade"
+					GameState.status.action = "Accepting trade from " .. req.name
+					HUD.Refresh(data, paused)
+					UILog.push("OK", "[AutoTrade] Accepting trade from " .. req.name)
+					GameBridge.Invoke("Trade", "yes", fromId)
+					return true
+				end
+			end
+
+			return false
+		end
+
+		-- Sender role
+		local targetNorm = AutoTrade.normName(cfg.targetUsername)
+		if targetNorm == "" or targetNorm == AutoTrade.normName(LocalPlayer.Name) then
+			return false
+		end
+
+		local items, offeredCount = AutoTrade.collectSendable(data, AutoTrade.session)
+		local maxItems = math.max(1, tonumber(cfg.maxItemsPerTrade) or 12)
+
+		if AutoTrade.inTrade and type(AutoTrade.session) == "table" then
+			GameState.status.state = "AutoTrade"
+			if #items > 0 and offeredCount < maxItems and (now - AutoTrade.lastAddAt >= 0.4) then
+				local item = items[1]
+				AutoTrade.lastAddAt = now
+				GameState.status.action = ("Sending %s: %s"):format(item.kind, item.key)
+				HUD.Refresh(data, paused)
+				if item.kind == "egg" then
+					GameBridge.Invoke("Trade", "add", "egg", item.key, item.count or 1)
+				else
+					GameBridge.Invoke("Trade", "add", item.kind, item.key)
+				end
+				return true
+			elseif offeredCount > 0 and AutoTrade.session.youReady ~= true and (now - AutoTrade.lastReadyAt >= 1.5) then
+				AutoTrade.lastReadyAt = now
+				GameState.status.action = ("Ready (%d items) -> %s"):format(offeredCount, tostring(cfg.targetUsername))
+				HUD.Refresh(data, paused)
+				GameBridge.Invoke("Trade", "ready", true)
+				return true
+			elseif offeredCount == 0 and #items == 0 and (now - AutoTrade.tradeOpenedAt >= 10) then
+				GameBridge.Invoke("Trade", "cancel")
+			else
+				GameState.status.action = ("Waiting on %s (%d items)"):format(tostring(cfg.targetUsername), offeredCount)
+				HUD.Refresh(data, paused)
+			end
+			return true
+		end
+
+		if #items == 0 then
+			return false
+		end
+
+		local targetPlayer: Player? = nil
+		for _, p in ipairs(Players:GetPlayers()) do
+			if AutoTrade.normName(p.Name) == targetNorm then
+				targetPlayer = p
+				break
+			end
+		end
+
+		if targetPlayer then
+			local askCd = math.max(3, tonumber(cfg.askCooldown) or 8)
+			if now - AutoTrade.lastAskAt >= askCd then
+				AutoTrade.lastAskAt = now
+				GameState.status.state = "AutoTrade"
+				GameState.status.action = ("Asking %s (%d items ready)"):format(targetPlayer.Name, #items)
+				HUD.Refresh(data, paused)
+				UILog.push("INFO", ("[AutoTrade] Asking %s to trade (%d items ready)"):format(targetPlayer.Name, #items))
+				GameBridge.Invoke("Trade", "ask", targetPlayer.UserId)
+				return true
+			end
+			return false
+		end
+
+		local tpCd = math.max(10, tonumber(cfg.teleportCooldown) or 25)
+		if now - AutoTrade.lastFindAt >= tpCd then
+			AutoTrade.findAndHop(tostring(cfg.targetUsername))
+		end
+		return false
+	end
+
 	local warnedNilData = false
 	local function step(myRun: number)
 		local data = GameState.GetData()
@@ -6039,6 +6493,11 @@
 			end
 		end
 
+		-- Priority 1.5: Cross-Server Auto-Trade (Sender / Receiver)
+		if AutoTrade.Step(data) then
+			return
+		end
+
 		-- Priority 2: Apply battle settings (non-blocking cooldown so server-rejected pass speed cannot stall loop)
 		ensureGameSettings(data)
 
@@ -6062,11 +6521,6 @@
 					return
 				end
 			end
-		end
-
-		-- Priority 3.5: Auto-Trade (Receiver beacon/accept or Sender cross-server trade)
-		if AutoTrade.Step(data) then
-			return
 		end
 
 		-- Priority 3.5: Auto Redeem Codes when account level meets requirements
@@ -6703,6 +7157,9 @@
 	function Runner.Stop()
 		active = false
 		runId += 1
+		AutoTrade.inTrade = false
+		AutoTrade.session = nil
+		table.clear(AutoTrade.incoming)
 		SpeedAndNoAnim.Restore()
 		RewardCloser.Restore()
 		maid:Clean()
@@ -6921,10 +7378,18 @@
 					end
 				else
 					consecutiveFailures += 1
-					logWarn(("Step error (%d/%d): %s"):format(consecutiveFailures, Config.Runtime.maxConsecutiveFailures, tostring(err)))
+					local rawErr = tostring(err):match("^[^\r\n]+") or "unknown error"
+					local shortErr = rawErr:match(":(%d+:.+)$")
+					if shortErr then
+						shortErr = "L" .. shortErr
+					else
+						shortErr = rawErr
+					end
+					warn("[APL_Kaitun] Step error full:\n" .. tostring(err))
+					UILog.push("WARN", ("Step error (%d/%d): %s"):format(consecutiveFailures, Config.Runtime.maxConsecutiveFailures, shortErr))
 					if consecutiveFailures >= Config.Runtime.maxConsecutiveFailures then
 						local waitSec = math.max(3, tonumber(Config.Runtime.recoveryCooldown) or 10)
-						local errLine = tostring(err):match("^[^\r\n]+") or "unknown error"
+						local errLine = shortErr
 						if #errLine > 60 then
 							errLine = string.sub(errLine, 1, 57) .. "..."
 						end
