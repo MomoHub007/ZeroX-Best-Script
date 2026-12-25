@@ -21,6 +21,7 @@
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local MarketplaceService = game:GetService("MarketplaceService")
 	local HttpService = game:GetService("HttpService")
+	local TeleportService = game:GetService("TeleportService")
 	local UserInputService = game:GetService("UserInputService")
 	local okCoreSvc, CoreGuiSvc = pcall(game.GetService, game, "CoreGui")
 	local CoreGui: Instance? = okCoreSvc and CoreGuiSvc or nil
@@ -261,12 +262,16 @@
 	local TutorialUI = requireChild(ClientFolder, "TutorialUI", 5, false)
 	local BossRush = safeRequireAny(SharedFolder, { "BossRush" }, 2)
 	local Pixelmas = safeRequireAny(SharedFolder, { "Pixelmas" }, 2)
+	local TradeItems = safeRequireAny(SharedFolder, { "TradeItems" }, 2)
 	local ServerClock = safeRequireAny(SharedFolder, { "ServerClock" }, 2)
 	local Ramen = safeRequireAny(SharedFolder, { "Ramen" }, 2)
 	local BossRushUI = safeRequireAny(ClientFolder, { "BossRushUI" }, 2)
 	local GameClock = safeRequireAny(ClientFolder, { "BattleClock", "Clock" }, 3)
 	local GameFX = safeRequireAny(ClientFolder, { "PixelEffects", "FX" }, 2)
 	local GameMoves = safeRequireAny(ClientFolder, { "Moves" }, 2)
+	local GameSpecials = safeRequireAny(ClientFolder, { "Specials" }, 2)
+	local GameAttacks = safeRequireAny(ClientFolder, { "Attacks" }, 2)
+	local GameMoves14 = safeRequireAny(ClientFolder, { "Moves14" }, 2)
 	local GameItemFX = safeRequireAny(ClientFolder, { "GearAbilityEffects", "ItemFX" }, 2)
 	local GameAssets = safeRequireAny(ClientFolder, { "Assets" }, 2)
 	local GameUIKit = safeRequireAny(ClientFolder, { "UIKit" }, 2)
@@ -347,12 +352,15 @@
 			-- Verified 1-to-1 against Shared.Defs.Chars (PlaceVersion 802)
 			priority = {	
 				damage = {
-					-- S-Tier (ProGameGuides)
-					"soulking",   -- Soul King (Divine — #1 overall)
-					"lioness",    -- Crimson Lioness
-					"herox",      -- Number One Hero
-					"moonfang",   -- Final Moon Fang
-					"despair",    -- Absolute Despair
+					-- S-Tier Divine & Secret (Verified Shared.Defs.Chars)
+					"soulking",     -- Soul King (Divine — #1 overall)
+					"maskking",     -- Masked Sovereign (Divine — Masks and Reapers)
+					"scythemaster", -- Stitched Scythemaster (Secret — Masks and Reapers)
+					"lioness",      -- Crimson Lioness (Secret)
+					"herox",        -- Number One Hero (Secret)
+					"moonfang",     -- Final Moon Fang (Secret)
+					"despair",      -- Absolute Despair (Secret)
+					-- S-Tier Mythic (ProGameGuides)
 					"ashknight",  -- Ashen Knight Commander / Knight of the Severed Universe
 					"firefoot",   -- Devil's Footprints / All-Creation Devil
 					"flamemask",  -- Masked Flame Swordswoman / Conqueror of Flames
@@ -433,10 +441,12 @@
 			singleRollCost = 50,
 			tenRollCost = 500,
 			fiftyRollCost = 2500,
-			-- STRICTLY S-Tier units of each role (Damage, Healer, Support, Tank)
+			-- STRICTLY S-Tier units of each role (Damage, Healer, Support, Tank) + all Secret/Divine
 			wantedUnits = {
-				-- S-Tier Damage
+				-- S-Tier Damage (Divine / Secret / Mythic)
 				soulking = true,
+				maskking = true,
+				scythemaster = true,
 				lioness = true,
 				herox = true,
 				moonfang = true,
@@ -696,6 +706,8 @@
 		Pixelmas = {
 			enabled = true,
 			autoClaimQuests = true,
+			autoOpenGifts = true,
+			autoBingoStamp = true,
 			autoBuyShop = true,
 			-- Priority order for Pixelmas Shop items (bought before spending Shards on Crystals when saveForShopBeforeCrystal = true)
 			shopPriority = { "yule", "santa", "mythic", "capsule", "crest", "ore", "egg", "ticket" },
@@ -727,6 +739,27 @@
 			-- Lock client FPS cap via setfpscap on PC/Android (0 or nil = disabled; automatically skipped on iOS to avoid Delta iOS crashes)
 			lockFps = 20,
 			allowIOSFpsCap = false,
+		},
+		AutoTrade = {
+			enabled = false,
+			-- "sender" = alt account that finds & trades items to targetUsername
+			-- "receiver" = main account that beacons its server & auto-accepts incoming trades
+			role = "sender",
+			targetUsername = "",
+			-- Optional whitelist for receiver (empty = accept from anyone)
+			allowedSenders = {},
+			-- Independent category toggles (all 4 categories)
+			sendChars = true,
+			sendGear = false,
+			sendPets = false,
+			sendEggs = true,
+			-- Minimum gear rarity to trade (4=Legendary, 5=Mythic, 6=Limited/Secret)
+			minGearRarity = 4,
+			protectShinyPets = true,
+			beaconUrl = "https://zerox-loader.zeroxscripthub.workers.dev",
+			beaconInterval = 45,
+			tradeInterval = 5,
+			teleportCooldown = 25,
 		},
 	}
 
@@ -816,7 +849,7 @@
 	-- 3. Logger & Maid
 	--------------------------------------------------------------------------------
 	local UILog = {
-		maxEntries = 60,
+		maxEntries = 30,
 		entries = {} :: { { ts: string, level: string, msg: string } },
 		onPush = nil :: (({ ts: string, level: string, msg: string }) -> ())?,
 	}
@@ -828,10 +861,10 @@
 			level = level,
 			msg = tostring(msg),
 		}
-		table.insert(UILog.entries, entry)
-		while #UILog.entries > UILog.maxEntries do
-			table.remove(UILog.entries, 1)
+		if #UILog.entries >= UILog.maxEntries then
+			table.clear(UILog.entries)
 		end
+		table.insert(UILog.entries, entry)
 		if UILog.onPush then
 			pcall(UILog.onPush, entry)
 		end
@@ -1096,13 +1129,15 @@
 			env._APL_NoAnimActive = true
 			setCutLayerVisible(false)
 
-			-- Patch Moves & ItemFX via safe table-field wrappers (avoids unstable hookfunction on weaker/mobile executors)
+			-- Patch Moves, CutIn & ItemFX via safe table-field wrappers (avoids unstable hookfunction on weaker/mobile executors)
 			env._OrigNoAnim = type(env._OrigNoAnim) == "table" and env._OrigNoAnim or {}
 			local targets: { { key: string, tbl: any, fnName: string } } = {
 				{ key = "Moves.Attack", tbl = GameMoves, fnName = "Attack" },
 				{ key = "Moves.Special", tbl = GameMoves, fnName = "Special" },
 				{ key = "Moves.Transform", tbl = GameMoves, fnName = "Transform" },
 				{ key = "ItemFX.Event", tbl = GameItemFX, fnName = "Event" },
+				{ key = "UI.CutIn", tbl = GameUI, fnName = "CutIn" },
+				{ key = "Moves14.HoundsCutIn", tbl = GameMoves14, fnName = "HoundsCutIn" },
 			}
 			for _, t in ipairs(targets) do
 				if type(t.tbl) == "table" and type(t.tbl[t.fnName]) == "function" then
@@ -1115,6 +1150,31 @@
 							return
 						end
 						return origFn(...)
+					end
+				end
+			end
+
+			-- Strip skill & attack animation tables (Specials / Attacks) to instant no-ops for maximum FPS
+			local function noopAnim() end
+			if type(GameSpecials) == "table" then
+				env._OrigSpecials = type(env._OrigSpecials) == "table" and env._OrigSpecials or {}
+				for spId, fn in pairs(GameSpecials) do
+					if type(fn) == "function" then
+						if not env._OrigSpecials[spId] then
+							env._OrigSpecials[spId] = fn
+						end
+						GameSpecials[spId] = noopAnim
+					end
+				end
+			end
+			if type(GameAttacks) == "table" then
+				env._OrigAttacks = type(env._OrigAttacks) == "table" and env._OrigAttacks or {}
+				for atkId, fn in pairs(GameAttacks) do
+					if type(fn) == "function" then
+						if not env._OrigAttacks[atkId] then
+							env._OrigAttacks[atkId] = fn
+						end
+						GameAttacks[atkId] = noopAnim
 					end
 				end
 			end
@@ -1180,6 +1240,27 @@
 			end
 			if type(GameItemFX) == "table" and type(env._OrigNoAnim["ItemFX.Event"]) == "function" then
 				GameItemFX.Event = env._OrigNoAnim["ItemFX.Event"]
+			end
+			if type(GameUI) == "table" and type(env._OrigNoAnim["UI.CutIn"]) == "function" then
+				GameUI.CutIn = env._OrigNoAnim["UI.CutIn"]
+			end
+			if type(GameMoves14) == "table" and type(env._OrigNoAnim["Moves14.HoundsCutIn"]) == "function" then
+				GameMoves14.HoundsCutIn = env._OrigNoAnim["Moves14.HoundsCutIn"]
+			end
+		end
+
+		if type(GameSpecials) == "table" and type(env._OrigSpecials) == "table" then
+			for spId, origFn in pairs(env._OrigSpecials) do
+				if type(origFn) == "function" then
+					GameSpecials[spId] = origFn
+				end
+			end
+		end
+		if type(GameAttacks) == "table" and type(env._OrigAttacks) == "table" then
+			for atkId, origFn in pairs(env._OrigAttacks) do
+				if type(origFn) == "function" then
+					GameAttacks[atkId] = origFn
+				end
 			end
 		end
 
@@ -2138,14 +2219,16 @@
 
 			local function considerCandidate(unitId: string, bannerId: string?, labelPrefix: string, unitCost: number?)
 				local isForce = forceSet[unitId] == true
+				local def = Defs.Chars and Defs.Chars[unitId]
+				local isSecretOrDivine = isUnitSecret(unitId, def) or isUnitDivine(unitId, def)
 				-- Phase 1: While any of the 4 main forceUnits is < +5, ONLY roll those 4 main units (save gems for them!)
 				if Config.Roll.finishForceUnitsFirst and anyForceUnfinished then
 					if not isForce then
 						return
 					end
 				else
-					-- Phase 2: All 4 main units are +5 -> roll S-Tier meta units only
-					if not Config.Roll.wantedUnits[unitId] then
+					-- Phase 2: All 4 main units are +5 -> roll S-Tier meta units + ANY Secret/Divine unit
+					if not Config.Roll.wantedUnits[unitId] and not isSecretOrDivine then
 						return
 					end
 				end
@@ -2158,8 +2241,7 @@
 					return
 				end
 				local isNew = curPlus < 0
-				local def = Defs.Chars and Defs.Chars[unitId]
-				local isRareBanner = bannerId ~= nil and (isUnitSecret(unitId, def) or isUnitDivine(unitId, def))
+				local isRareBanner = bannerId ~= nil and isSecretOrDivine
 				-- Priority 1: unowned forceUnit, 2: forceUnit < +5, 2.5: unowned Secret/Divine on live event banner, 3: unowned wantedUnit, 3.5: Secret/Divine < +5, 4: wantedUnit < +5
 				local prio = if isForce and isNew
 					then 1
@@ -2201,15 +2283,33 @@
 				end
 			end
 
+			local seenBannerIds: { [string]: boolean } = {}
+			local function scanEventBanner(banner: any)
+				if type(banner) ~= "table" or type(banner.id) ~= "string" or seenBannerIds[banner.id] then
+					return
+				end
+				seenBannerIds[banner.id] = true
+				local bCost = tonumber(banner.rollCost) or Config.Roll.singleRollCost
+				checkBannerPool(banner.divine, banner.id, bCost)
+				checkBannerPool(banner.secret, banner.id, bCost)
+				checkBannerPool(banner.featured, banner.id, bCost)
+				checkBannerPool(banner.legends, banner.id, bCost)
+			end
+
+			if type(BannerUI) == "table" and type(BannerUI.Live) == "function" then
+				local okLiveUI, uiBanners = pcall(BannerUI.Live)
+				if okLiveUI and type(uiBanners) == "table" then
+					for _, banner in ipairs(uiBanners) do
+						scanEventBanner(banner)
+					end
+				end
+			end
+
 			if type(Defs.Banners) == "table" then
 				for _, banner in ipairs(Defs.Banners) do
 					local okLive, isLive = pcall(Defs.BannerLive, banner, nowSec)
 					if okLive and isLive then
-						local bCost = tonumber(banner.rollCost) or Config.Roll.singleRollCost
-						checkBannerPool(banner.featured, banner.id, bCost)
-						checkBannerPool(banner.legends, banner.id, bCost)
-						checkBannerPool(banner.secret, banner.id, bCost)
-						checkBannerPool(banner.divine, banner.id, bCost)
+						scanEventBanner(banner)
 					end
 				end
 			end
@@ -4467,9 +4567,34 @@
 		HUD.logScroll = logScroll
 
 		local logSeq = 0
+		local function updateLogTitle()
+			logTitle.Text = ("ACTIVITY LOG (%d/%d)"):format(#HUD.logLabels, UILog.maxEntries)
+		end
+
+		local function clearLogUI()
+			for _, lbl in ipairs(HUD.logLabels) do
+				if lbl and lbl.Parent then
+					lbl:Destroy()
+				end
+			end
+			table.clear(HUD.logLabels)
+			if HUD.logScroll then
+				for _, ch in ipairs(HUD.logScroll:GetChildren()) do
+					if ch:IsA("TextLabel") then
+						ch:Destroy()
+					end
+				end
+				HUD.logScroll.CanvasPosition = Vector2.new(0, 0)
+			end
+			updateLogTitle()
+		end
+
 		local function appendLogLabel(entry: { ts: string, level: string, msg: string })
 			if not HUD.logScroll then
 				return
+			end
+			if #HUD.logLabels >= UILog.maxEntries then
+				clearLogUI()
 			end
 			logSeq += 1
 			local col = Color3.fromRGB(215, 232, 255)
@@ -4482,25 +4607,20 @@
 			end
 			local row = Instance.new("TextLabel")
 			row.LayoutOrder = logSeq
-			row.Size = UDim2.new(1, -6, 0, 0)
-			row.AutomaticSize = Enum.AutomaticSize.Y
+			row.Size = UDim2.new(1, -6, 0, 16)
 			row.BackgroundTransparency = 1
 			row.Font = Enum.Font.Code
 			row.TextSize = 11
-			row.TextWrapped = true
+			row.TextWrapped = false
+			row.TextTruncate = Enum.TextTruncate.AtEnd
 			row.TextXAlignment = Enum.TextXAlignment.Left
-			row.TextYAlignment = Enum.TextYAlignment.Top
+			row.TextYAlignment = Enum.TextYAlignment.Center
 			row.TextColor3 = col
 			row.Text = ("[%s] %s"):format(entry.ts, entry.msg)
 			row.ZIndex = 47
 			row.Parent = HUD.logScroll
 			table.insert(HUD.logLabels, row)
-			while #HUD.logLabels > UILog.maxEntries do
-				local old = table.remove(HUD.logLabels, 1)
-				if old then
-					old:Destroy()
-				end
-			end
+			updateLogTitle()
 			task.defer(function()
 				if HUD.logScroll then
 					HUD.logScroll.CanvasPosition = Vector2.new(0, math.max(0, HUD.logScroll.AbsoluteCanvasSize.Y - HUD.logScroll.AbsoluteWindowSize.Y))
@@ -4511,6 +4631,7 @@
 		for _, existing in ipairs(UILog.entries) do
 			appendLogLabel(existing)
 		end
+		updateLogTitle()
 		UILog.onPush = appendLogLabel
 
 		local function setLogOpen(open: boolean)
@@ -4527,10 +4648,7 @@
 		end))
 		maid:Give(logClearBtn.MouseButton1Click:Connect(function()
 			table.clear(UILog.entries)
-			for _, lbl in ipairs(HUD.logLabels) do
-				lbl:Destroy()
-			end
-			table.clear(HUD.logLabels)
+			clearLogUI()
 		end))
 
 		mountGui(gui)
@@ -5642,6 +5760,77 @@
 		local pmData = type(data.pixelmas) == "table" and data.pixelmas or {}
 		local shards = tonumber(pmData.shards) or 0
 
+		-- 1B. Auto-Open Pixelmas Advent Presents (free unlocked "new" gifts only; skips Robux "missed" gifts)
+		local presents = type(Pixelmas.Presents) == "table" and Pixelmas.Presents or nil
+		if presents then
+			local nowP = PixelmasHelper.getNowUnix()
+			if type(presents.Clock) == "function" then
+				local okClk, tClk = pcall(presents.Clock, nowP)
+				if okClk and type(tClk) == "number" then
+					nowP = tClk
+				end
+			end
+
+			if Config.Pixelmas.autoOpenGifts ~= false
+				and type(presents.Live) == "function"
+				and type(presents.GiftState) == "function"
+				and type(presents.Gifts) == "table"
+			then
+				local okGLive, gLive = pcall(presents.Live, presents.PresentsOn, nowP)
+				if okGLive and gLive == true then
+					for slotIdx = 1, #presents.Gifts do
+						local fk = "gift_" .. tostring(slotIdx)
+						if now >= (PixelmasHelper.failUntil[fk] or 0) then
+							local okSt, gState = pcall(presents.GiftState, pmData, slotIdx, nowP)
+							if okSt and gState == "new" then
+								PixelmasHelper.lastRunAt = now
+								GameState.status.state = "Pixelmas"
+								GameState.status.action = ("Open Pixelmas Gift #%d"):format(slotIdx)
+								HUD.Refresh(data, paused)
+								local ok, res = GameBridge.Invoke("PixelmasGift", slotIdx)
+								if ok and (res == true or (type(res) == "table" and res.ok)) then
+									return true
+								end
+								PixelmasHelper.failUntil[fk] = os.clock() + failCd
+								return false
+							end
+						end
+					end
+				end
+			end
+
+			-- 1C. Auto-Stamp Pixelmas Bingo (uses earned stamps in bank; prioritizes diagonal cells first for bonus rewards)
+			if Config.Pixelmas.autoBingoStamp ~= false
+				and type(presents.Live) == "function"
+				and type(presents.BingoOf) == "function"
+			then
+				local okBLive, bLive = pcall(presents.Live, presents.BingoOn, nowP)
+				if okBLive and bLive == true then
+					local okB, bingo = pcall(presents.BingoOf, pmData)
+					local maxCards = (type(presents.CardPrizes) == "table" and #presents.CardPrizes > 0) and #presents.CardPrizes or 2
+					if okB and type(bingo) == "table" and (tonumber(bingo.cards) or 0) < maxCards and (tonumber(bingo.bank) or 0) > 0 then
+						local cardMask = tonumber(bingo.card) or 0
+						local pickOrder = { 1, 7, 13, 19, 25, 5, 9, 17, 21, 2, 3, 4, 6, 8, 10, 11, 12, 14, 15, 16, 18, 20, 22, 23, 24 }
+						for _, cellIdx in ipairs(pickOrder) do
+							local fk = "bingo_" .. tostring(cellIdx)
+							if not bit32.btest(cardMask, 2 ^ (cellIdx - 1)) and now >= (PixelmasHelper.failUntil[fk] or 0) then
+								PixelmasHelper.lastRunAt = now
+								GameState.status.state = "Pixelmas"
+								GameState.status.action = ("Stamp Pixelmas Bingo #%d (bank=%d)"):format(cellIdx, tonumber(bingo.bank) or 0)
+								HUD.Refresh(data, paused)
+								local ok, res = GameBridge.Invoke("PixelmasStamp", cellIdx)
+								if ok and (res == true or (type(res) == "table" and res.ok)) then
+									return true
+								end
+								PixelmasHelper.failUntil[fk] = os.clock() + failCd
+								return false
+							end
+						end
+					end
+				end
+			end
+		end
+
 		-- 2. Auto-Buy Pixelmas Shop items by shopPriority
 		local anyShopRemaining = false
 		if Config.Pixelmas.autoBuyShop ~= false and type(Pixelmas.Shop) == "table" then
@@ -5873,6 +6062,11 @@
 					return
 				end
 			end
+		end
+
+		-- Priority 3.5: Auto-Trade (Receiver beacon/accept or Sender cross-server trade)
+		if AutoTrade.Step(data) then
+			return
 		end
 
 		-- Priority 3.5: Auto Redeem Codes when account level meets requirements
@@ -6578,6 +6772,9 @@
 		runStage("GameState.AttachListeners", function()
 			GameState.AttachListeners(maid)
 		end)
+		runStage("AutoTrade.Attach", function()
+			AutoTrade.Attach(maid)
+		end)
 		runStage("HUD.Build", function()
 			HUD.Build(maid, Runner.TogglePause, Runner.Stop)
 		end)
@@ -6679,6 +6876,8 @@
 								end)
 								if ok and type(res) == "table" and res.ok then
 									GameState.stats.rolls += rollPlan.count
+									local bLabel = tostring(rollPlan.bannerId or featuredArg or "standard")
+									UILog.push("OK", ("[AutoRoll] Rolled x%d (%s) | Total: %d"):format(rollPlan.count, bLabel, GameState.stats.rolls))
 								else
 									local msg = (type(res) == "table" and type(res.msg) == "string") and string.lower(res.msg) or ""
 									if string.find(msg, "too fast", 1, true) then
