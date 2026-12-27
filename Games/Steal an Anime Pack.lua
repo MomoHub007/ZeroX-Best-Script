@@ -107,12 +107,18 @@ local DefaultConfig = {
 		Enabled = true,
 		Mode = "Hybrid",            -- "Hybrid" (farm between dungeons) or "DungeonOnly"
 		MinSpeed = 50e9,            -- Minimum Speed required before entering Dungeon (50B)
-		IntervalMinutes = 5,        -- Delay 5 minutes after finishing a dungeon before running the next one
-		Rotation = { "Valley Of The End", "Ghoul's Playground", "Infinite Train" },
+		IntervalMinutes = 5,        -- Delay 5 minutes after finishing a dungeon/burst before running the next one
+		Rotation = { "Krampus Raid", "Valley Of The End", "Ghoul's Playground", "Infinite Train" },
+		RunCounts = {               -- Consecutive runs per Raid/Dungeon before advancing to next entry in Rotation
+			["Krampus Raid"] = 5,
+			["Infinite Train"] = 1,
+			["Valley Of The End"] = 1,
+			["Ghoul's Playground"] = 1,
+		},
 		RaidHighestDifficulty = true, -- Auto-select highest unlocked Raid difficulty (Nightmare -> Hard -> Normal)
 		ExitAtFloor = 0,            -- 0 = fight until finished/defeated, >0 = exit at this floor
 		MaxRunSeconds = 240,        -- Safety time cap per dungeon run
-		AutoBestTeam = true,        -- Automatically select top 4 units
+		AutoBestTeam = true,        -- Automatically select top 4/5 units
 		AutoFight = true,           -- Auto StartNow, SetAuto(true), and target enemies inside dungeon
 		AutoUlt = true,             -- Auto SetAutoUlt(true) + direct Towers.Ult(unitId) firing
 		AutoTrainInDungeon = true,  -- Auto spawn & run Dungeon Treadmill + Auto Boost inside dungeon
@@ -174,6 +180,18 @@ local DefaultConfig = {
 		MaxSpinsPerPass = 15,
 	},
 
+	-- Auto Dragon Bolls (grab #1 & #2 on Lobby map + auto summon Shenran when holding all 7)
+	AutoDragonBalls = {
+		Enabled = true,
+		CollectMapBalls = true,
+		AutoSummon = true,
+	},
+
+	-- Auto Summon Krampus (when holding all 6 body parts and 3-day cooldown is ready)
+	AutoKrampusSummon = {
+		Enabled = true,
+	},
+
 	-- Inventory & Protection
 	AutoLockRare = true,
 	LockMinRarity = "Mythical",
@@ -200,6 +218,8 @@ local DefaultConfig = {
 		AutoSummon = 6,
 		AutoCraft = 8,
 		AutoSyringe = 8,
+		DragonBallSummon = 10,
+		KrampusSummon = 10,
 	},
 
 	-- Optional Discord Webhook
@@ -441,6 +461,8 @@ function GameBridge.Init()
 			"CraftMachineConfig",
 			"RaidMenuConfig",
 			"RaidModes",
+			"KrampusConfig",
+			"ShenronConfig",
 		}) do
 			GameBridge.Configs[name] = safeRequire(configs:FindFirstChild(name))
 		end
@@ -595,6 +617,32 @@ end
 
 function GameBridge.IsCarryingGift()
 	return LocalPlayer:GetAttribute("CarryingGift") ~= nil
+end
+
+function GameBridge.IsCarryingDragonBall()
+	if LocalPlayer:GetAttribute("CarryingDragonBall") ~= nil then
+		return true
+	end
+	local char = LocalPlayer.Character
+	if not char then
+		return false
+	end
+	local gameFolder = workspace:FindFirstChild("Game")
+	if not gameFolder then
+		return false
+	end
+	for _, child in ipairs(gameFolder:GetChildren()) do
+		if child:IsA("Model") and child:GetAttribute("DragonBall") ~= nil then
+			local part = child.PrimaryPart or child:FindFirstChild("Ball")
+			if part and part:IsA("BasePart") and not part.Anchored then
+				local weld = part:FindFirstChildOfClass("WeldConstraint")
+				if weld and weld.Part0 and weld.Part0:IsDescendantOf(char) then
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 
 function GameBridge.IsCarryingPack()
@@ -1259,6 +1307,8 @@ local Session = {
 		Ended = false,
 		LastRunAt = 0,
 		RotationIndex = 1,
+		RotationRunsDone = 0,
+		InBurst = false,
 		CurrentName = "",
 	},
 	LastRun = {}, -- Cooldown tracker by key
@@ -2915,6 +2965,277 @@ local function runChristmasOpenGifts()
 	return openedAny
 end
 
+local function pickBestMapDragonBall(bosses)
+	local gameFolder = workspace:FindFirstChild("Game")
+	if not gameFolder then
+		return nil
+	end
+	local _, _, hrp = getCharacterParts()
+	local myPos = hrp and hrp.Position or Vector3.zero
+	local nowServer = workspace:GetServerTimeNow()
+
+	local bestBall, bestScore = nil, -math.huge
+	for _, child in ipairs(gameFolder:GetChildren()) do
+		if child:IsA("Model") then
+			local ballNum = tonumber(child:GetAttribute("DragonBall"))
+			if ballNum and ballNum >= 1 and ballNum <= 7 then
+				local owned = math.floor(tonumber(LocalPlayer:GetAttribute("DragonBall" .. tostring(ballNum) .. "Count")) or 0)
+				if owned < 1 then
+					local spawnedAt = tonumber(child:GetAttribute("SpawnedAt")) or 0
+					if spawnedAt <= 0 or (nowServer - spawnedAt) >= 1.8 then
+						local part = child.PrimaryPart or child:FindFirstChild("Ball") or child:FindFirstChildWhichIsA("BasePart")
+						if part and part:IsA("BasePart") and part.Anchored then
+							local prompt = child:FindFirstChildWhichIsA("ProximityPrompt", true)
+							if prompt and prompt.Enabled then
+								local pos = getPromptWorldPos(prompt, part)
+								if pos then
+									local bossDist = BossTracker.GetNearestBossDistance(pos, bosses)
+									if bossDist >= Config.BossCampRadius then
+										local myDist = Vector3.new(pos.X - myPos.X, 0, pos.Z - myPos.Z).Magnitude
+										local score = 10000 - myDist * 0.5 + math.min(bossDist, 60) * 3
+										if score > bestScore then
+											bestScore = score
+											bestBall = {
+												Model = child,
+												Part = part,
+												Prompt = prompt,
+												Number = ballNum,
+											}
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestBall
+end
+
+local function hasUnownedMapDragonBall()
+	local cfg = Config.AutoDragonBalls
+	if not (cfg and cfg.Enabled and cfg.CollectMapBalls ~= false) then
+		return false
+	end
+	local gameFolder = workspace:FindFirstChild("Game")
+	if not gameFolder then
+		return false
+	end
+	for _, child in ipairs(gameFolder:GetChildren()) do
+		if child:IsA("Model") then
+			local ballNum = tonumber(child:GetAttribute("DragonBall"))
+			if ballNum and ballNum >= 1 and ballNum <= 7 then
+				local owned = math.floor(tonumber(LocalPlayer:GetAttribute("DragonBall" .. tostring(ballNum) .. "Count")) or 0)
+				if owned < 1 then
+					local part = child.PrimaryPart or child:FindFirstChild("Ball") or child:FindFirstChildWhichIsA("BasePart")
+					if part and part:IsA("BasePart") and part.Anchored then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function runDragonBallFarm(isActiveFn)
+	local cfg = Config.AutoDragonBalls
+	if not (cfg and cfg.Enabled and cfg.CollectMapBalls ~= false) then
+		return false
+	end
+
+	-- If already carrying a Dragon Boll, run straight back to SafeZone to claim it
+	if GameBridge.IsCarryingDragonBall() then
+		Session.CurrentState = "ReturnDragonBall"
+		Session.Detail = "Delivering Dragon Boll to SafeZone"
+		Movement.RetreatToSafeZone(isActiveFn)
+		return true
+	end
+
+	local bosses = BossTracker.GetBossSnapshots(Config.BossPredictSeconds)
+	local ball = pickBestMapDragonBall(bosses)
+	if not ball then
+		return false
+	end
+
+	if GameBridge.IsTrainingTreadmill() then
+		GameBridge.Fire("Treadmill", "ExitRequest")
+		task.wait(0.2)
+	end
+
+	local maxAttempts = Config.MaxGrabRetries or 4
+	for attempt = 1, maxAttempts do
+		if not isActiveFn() then
+			return false
+		end
+		if GameBridge.IsCarryingDragonBall() then
+			break
+		end
+		if not ball.Model.Parent or not ball.Part.Parent or not ball.Part.Anchored or not ball.Prompt.Parent or not ball.Prompt.Enabled then
+			return false
+		end
+
+		Session.CurrentState = "DragonBalls"
+		Session.Detail = string.format("Running to Dragon Boll #%d (#%d)", ball.Number, attempt)
+
+		local reached, reason = Movement.RunToSafe(function()
+			if not ball.Model.Parent or not ball.Part.Parent or not ball.Part.Anchored or not ball.Prompt.Parent or not ball.Prompt.Enabled then
+				return nil
+			end
+			return getPromptWorldPos(ball.Prompt, ball.Part)
+		end, {
+			ArriveDist = Config.PickupDistance,
+			Timeout = 45,
+			AbortOnEmergency = false,
+			IsActive = isActiveFn,
+		})
+
+		if not reached then
+			if reason == "HIT_BY_BOSS" or reason == "NO_CHARACTER" then
+				Session.Detail = string.format("Hit by boss! Retrying Dragon Boll #%d", ball.Number)
+				waitUntilRecovered(isActiveFn, 6)
+				continue
+			elseif reason == "TARGET_LOST" then
+				return false
+			else
+				continue
+			end
+		end
+
+		if not ball.Model.Parent or not ball.Part.Parent or not ball.Part.Anchored or not ball.Prompt.Parent or not ball.Prompt.Enabled then
+			return false
+		end
+
+		Session.Detail = string.format("Grabbing Dragon Boll #%d", ball.Number)
+		local grabbed, grabReason = holdStealPrompt(ball.Prompt, ball.Part, isActiveFn, function()
+			return GameBridge.IsCarryingDragonBall() or not ball.Prompt.Parent or not ball.Prompt.Enabled or not ball.Part.Anchored
+		end)
+
+		if grabbed or GameBridge.IsCarryingDragonBall() then
+			break
+		elseif grabReason == "HIT_BY_BOSS" or grabReason == "NO_CHARACTER" then
+			Session.Detail = string.format("Boss hit mid-grab! Retrying Dragon Boll #%d", ball.Number)
+			waitUntilRecovered(isActiveFn, 6)
+			continue
+		end
+		task.wait(0.15)
+	end
+
+	if GameBridge.IsCarryingDragonBall() then
+		Session.CurrentState = "ReturnDragonBall"
+		Session.Detail = string.format("Got Dragon Boll #%d! Returning to SafeZone", ball.Number)
+		Movement.RetreatToSafeZone(isActiveFn)
+		task.wait(0.25)
+		return true
+	end
+	return false
+end
+
+local function runAutoSummonShenron()
+	local cfg = Config.AutoDragonBalls
+	if not (cfg and cfg.Enabled and cfg.AutoSummon ~= false) then
+		return false
+	end
+	if not canRunCooldown("DragonBallSummon", Config.Cooldowns.DragonBallSummon or 10) then
+		return false
+	end
+
+	local sc = GameBridge.Configs.ShenronConfig
+	if type(sc) == "table" and type(sc.IsActive) == "function" then
+		local okAct, active = pcall(sc.IsActive)
+		if okAct and not active then
+			return false
+		end
+	end
+
+	local summonAttr = (type(sc) == "table" and type(sc.SummonedAttribute) == "string") and sc.SummonedAttribute or "ShenronSummoned"
+	local cdUntil = tonumber(LocalPlayer:GetAttribute(summonAttr)) or 0
+	if cdUntil > workspace:GetServerTimeNow() then
+		return false
+	end
+
+	local balls = (type(sc) == "table" and type(sc.Balls) == "table" and #sc.Balls > 0) and sc.Balls or {
+		{ Item = "DragonBall1" },
+		{ Item = "DragonBall2" },
+		{ Item = "DragonBall3" },
+		{ Item = "DragonBall4" },
+		{ Item = "DragonBall5" },
+		{ Item = "DragonBall6" },
+		{ Item = "DragonBall7" },
+	}
+	for _, b in ipairs(balls) do
+		local item = type(b) == "table" and b.Item or nil
+		if type(item) ~= "string" then
+			return false
+		end
+		local cnt = math.floor(tonumber(LocalPlayer:GetAttribute(item .. "Count")) or 0)
+		if cnt < 1 then
+			return false
+		end
+	end
+
+	local ns = (type(sc) == "table" and type(sc.Remote) == "table" and sc.Remote.Namespace) or "Shenron"
+	local fn = (type(sc) == "table" and type(sc.Remote) == "table" and sc.Remote.Summon) or "Summon"
+	Session.CurrentState = "SummonShenron"
+	Session.Detail = "Summoning Shenran with 7 Dragon Bolls..."
+	local ok, res = GameBridge.Invoke(ns, fn)
+	if ok and type(res) == "table" and res.Success then
+		Session.Detail = "Summoned Shenran! (" .. tostring(res.Unit or "Shenron") .. ")"
+		return true
+	end
+	return false
+end
+
+local function runAutoSummonKrampus()
+	local cfg = Config.AutoKrampusSummon
+	if not (cfg and cfg.Enabled) then
+		return false
+	end
+	if not canRunCooldown("KrampusSummon", Config.Cooldowns.KrampusSummon or 10) then
+		return false
+	end
+
+	local kc = GameBridge.Configs.KrampusConfig
+	local summonCfg = type(kc) == "table" and type(kc.Summon) == "table" and kc.Summon or nil
+	local summonAttr = (summonCfg and type(summonCfg.SummonedAttribute) == "string") and summonCfg.SummonedAttribute or "KrampusSummoned"
+	local cdUntil = tonumber(LocalPlayer:GetAttribute(summonAttr)) or 0
+	if cdUntil > workspace:GetServerTimeNow() then
+		return false
+	end
+
+	local parts = (summonCfg and type(summonCfg.Parts) == "table" and #summonCfg.Parts > 0) and summonCfg.Parts or {
+		{ Item = "KrampusHorns" },
+		{ Item = "KrampusLeftClaw" },
+		{ Item = "KrampusRightClaw" },
+		{ Item = "KrampusHead" },
+		{ Item = "KrampusBody" },
+		{ Item = "KrampusHooves" },
+	}
+	for _, p in ipairs(parts) do
+		local item = type(p) == "table" and p.Item or nil
+		if type(item) ~= "string" then
+			return false
+		end
+		local cnt = math.floor(tonumber(LocalPlayer:GetAttribute(item .. "Count")) or 0)
+		if cnt < 1 then
+			return false
+		end
+	end
+
+	local ns = (type(kc) == "table" and type(kc.Remote) == "table" and kc.Remote.Namespace) or "Krampus"
+	local fn = (type(kc) == "table" and type(kc.Remote) == "table" and kc.Remote.Summon) or "Summon"
+	Session.CurrentState = "SummonKrampus"
+	Session.Detail = "Summoning Krampus with 6 pieces..."
+	local ok, res = GameBridge.Invoke(ns, fn)
+	if ok and type(res) == "table" and res.Success then
+		Session.Detail = "Summoned Krampus! (" .. tostring(res.Unit or "Krampus") .. ")"
+		return true
+	end
+	return false
+end
+
 local function pickBestChristmasGift(bosses)
 	local giftsFolder = workspace:FindFirstChild("ChristmasGifts")
 	if not giftsFolder then
@@ -3109,6 +3430,9 @@ local DUNGEON_NO_TEAM_STAGES = {
 	ValleyOfTheEnd = true,
 	GhoulsPlayground = true,
 	InfiniteTrain = true,
+	KrampusRaid = true,
+	KrampusGate = true,
+	DragonBalls = true,
 }
 
 local function isUnitDungeonPlayable(item)
@@ -4328,7 +4652,13 @@ local function loadDungeonRotationState()
 				local okD, data = pcall(function() return HttpService:JSONDecode(raw) end)
 				if okD and type(data) == "table" then
 					if type(data.RotationIndex) == "number" then
-						Session.Dungeon.RotationIndex = data.RotationIndex
+						Session.Dungeon.RotationIndex = math.max(1, math.floor(data.RotationIndex))
+					end
+					if type(data.RotationRunsDone) == "number" then
+						Session.Dungeon.RotationRunsDone = math.max(0, math.floor(data.RotationRunsDone))
+					end
+					if type(data.InBurst) == "boolean" then
+						Session.Dungeon.InBurst = data.InBurst
 					end
 					if type(data.LastRunUnix) == "number" then
 						local elapsed = math.max(0, os.time() - data.LastRunUnix)
@@ -4345,6 +4675,8 @@ local function saveDungeonRotationState()
 		pcall(function()
 			local payload = HttpService:JSONEncode({
 				RotationIndex = Session.Dungeon.RotationIndex,
+				RotationRunsDone = Session.Dungeon.RotationRunsDone or 0,
+				InBurst = Session.Dungeon.InBurst == true,
 				LastRunUnix = os.time(),
 			})
 			writefile(getDungeonStateFile(), payload)
@@ -4366,9 +4698,78 @@ local function getDungeonRotation()
 		table.sort(list)
 	end
 	if #list == 0 then
-		list = { "Valley Of The End", "Ghoul's Playground", "Infinite Train" }
+		list = { "Krampus Raid", "Valley Of The End", "Ghoul's Playground", "Infinite Train" }
 	end
 	return list
+end
+
+local function canonicalDungeonBaseName(rawName)
+	if type(rawName) ~= "string" or rawName == "" then
+		return "Valley Of The End"
+	end
+	local trimmed = rawName:match("^%s*(.-)%s*$") or rawName
+	local lower = trimmed:lower()
+	if lower == "valley" or lower == "valey" or lower == "valley of the end" then
+		return "Valley Of The End"
+	end
+	if lower == "ghoul" or lower == "ghouls playground" or lower == "ghoul's playground" then
+		return "Ghoul's Playground"
+	end
+	if lower == "krampus" or lower == "kampus" or lower == "krampus raid" or lower:sub(1, 12) == "krampus raid" then
+		return "Krampus Raid"
+	end
+	if lower == "raid" or lower == "infinite train" or lower:sub(1, 14) == "infinite train" then
+		return "Infinite Train"
+	end
+	if type(GameBridge.Configs.RaidModes) == "table" and type(GameBridge.Configs.RaidModes.Bare) == "function" then
+		local okBare, bare = pcall(GameBridge.Configs.RaidModes.Bare, trimmed)
+		if okBare and type(bare) == "string" and bare ~= "" then
+			return bare
+		end
+	end
+	return trimmed
+end
+
+local function parseRotationEntry(entry)
+	if type(entry) == "table" then
+		local n = entry.Name or entry.Dungeon or entry[1]
+		local r = tonumber(entry.Runs or entry.Count or entry[2])
+		if r and r >= 1 then
+			return tostring(n or ""), math.floor(r)
+		end
+		return tostring(n or ""), nil
+	end
+	return tostring(entry or ""), nil
+end
+
+local function getDungeonRunCount(rawEntry)
+	local rawName, inlineRuns = parseRotationEntry(rawEntry)
+	if inlineRuns and inlineRuns >= 1 then
+		return inlineRuns
+	end
+	local cfg = Config.AutoDungeon
+	local runCounts = type(cfg) == "table" and type(cfg.RunCounts) == "table" and cfg.RunCounts or nil
+	if runCounts then
+		local direct = tonumber(runCounts[rawName])
+		if direct and direct >= 1 then
+			return math.floor(direct)
+		end
+		local canon = canonicalDungeonBaseName(rawName)
+		local canonVal = tonumber(runCounts[canon])
+		if canonVal and canonVal >= 1 then
+			return math.floor(canonVal)
+		end
+		local canonLower = canon:lower()
+		for k, v in pairs(runCounts) do
+			if type(k) == "string" and canonicalDungeonBaseName(k):lower() == canonLower then
+				local num = tonumber(v)
+				if num and num >= 1 then
+					return math.floor(num)
+				end
+			end
+		end
+	end
+	return 1
 end
 
 local function getHighestUnlockedRaidParty(baseRaidName)
@@ -4383,12 +4784,22 @@ local function getHighestUnlockedRaidParty(baseRaidName)
 			end
 		end
 		if not raidDef and type(raidCfg.Raids) == "table" then
-			raidDef = raidCfg.Raids[1]
+			local targetLower = tostring(baseRaidName):lower()
+			for _, r in ipairs(raidCfg.Raids) do
+				if type(r) == "table" and type(r.Name) == "string" and r.Name:lower() == targetLower then
+					raidDef = r
+					break
+				end
+			end
+			if not raidDef then
+				raidDef = raidCfg.Raids[1]
+			end
 		end
 	end
 
 	local raidName = (type(raidDef) == "table" and type(raidDef.Name) == "string") and raidDef.Name or baseRaidName
-	local saveKey = (type(raidDef) == "table" and type(raidDef.SaveKey) == "string") and raidDef.SaveKey or "ValleyTower"
+	local defaultSaveKey = (raidName:lower():find("krampus") and "KrampusKey") or "ValleyTower"
+	local saveKey = (type(raidDef) == "table" and type(raidDef.SaveKey) == "string") and raidDef.SaveKey or defaultSaveKey
 	local saveData = GameBridge.GetData(saveKey)
 
 	if type(raidModes) == "table" and type(raidModes.List) == "table" and #raidModes.List > 0 then
@@ -4432,7 +4843,8 @@ local function getHighestUnlockedRaidParty(baseRaidName)
 	return raidName
 end
 
-local function resolveDungeonPartyName(rawName)
+local function resolveDungeonPartyName(rawEntry)
+	local rawName = parseRotationEntry(rawEntry)
 	if type(rawName) ~= "string" or rawName == "" then
 		return "Valley Of The End"
 	end
@@ -4446,7 +4858,8 @@ local function resolveDungeonPartyName(rawName)
 
 	local cfg = Config.AutoDungeon
 	local raidCfg = GameBridge.Configs.RaidMenuConfig
-	local isRaidAlias = (lower == "raid" or lower == "infinite train" or lower:sub(1, 14) == "infinite train")
+	local isRaidAlias = (lower == "raid" or lower == "infinite train" or lower:sub(1, 14) == "infinite train"
+		or lower == "krampus" or lower == "kampus" or lower == "krampus raid" or lower:sub(1, 12) == "krampus raid")
 	if not isRaidAlias and type(raidCfg) == "table" and type(raidCfg.Get) == "function" then
 		local okGet, res = pcall(raidCfg.Get, rawName)
 		if okGet and type(res) == "table" then
@@ -4455,13 +4868,7 @@ local function resolveDungeonPartyName(rawName)
 	end
 
 	if isRaidAlias then
-		local baseName = (lower == "raid") and "Infinite Train" or rawName
-		if type(GameBridge.Configs.RaidModes) == "table" and type(GameBridge.Configs.RaidModes.Bare) == "function" then
-			local okBare, bare = pcall(GameBridge.Configs.RaidModes.Bare, baseName)
-			if okBare and type(bare) == "string" and bare ~= "" then
-				baseName = bare
-			end
-		end
+		local baseName = canonicalDungeonBaseName(rawName)
 		if cfg.RaidHighestDifficulty ~= false then
 			return getHighestUnlockedRaidParty(baseName)
 		end
@@ -4474,6 +4881,7 @@ local function resolveDungeonPartyName(rawName)
 				if okLock and locked ~= nil then
 					return getHighestUnlockedRaidParty(raidDef.Name or baseName)
 				end
+				return rawName
 			end
 		end
 		return baseName
@@ -4503,7 +4911,11 @@ local function shouldRunDungeon(snap)
 			return false
 		end
 	end
-	if GameBridge.IsCarryingPack() or GameBridge.IsCarryingGift() then
+	if GameBridge.IsCarryingPack() or GameBridge.IsCarryingGift() or GameBridge.IsCarryingDragonBall() then
+		return false
+	end
+	-- Do not interrupt active map Dragon Boll pickup
+	if hasUnownedMapDragonBall() then
 		return false
 	end
 	-- Do not interrupt active Christmas event in Hybrid mode
@@ -4513,15 +4925,24 @@ local function shouldRunDungeon(snap)
 			return false
 		end
 	end
+
+	local now = os.clock()
+	-- Consecutive multi-run burst (Mode A): re-enter immediately after short 5s warmup without waiting IntervalMinutes
+	if Session.Dungeon.InBurst then
+		if (now - Session.StartedAt) < 5 then
+			return false
+		end
+		return (now - Session.Dungeon.LastRunAt) >= 5
+	end
+
 	if cfg.Mode == "DungeonOnly" then
 		if Session.Dungeon.LastRunAt == 0 then
 			return true
 		end
 		local delaySec = math.max(5, (tonumber(cfg.IntervalMinutes) or 5) * 60)
-		return (os.clock() - Session.Dungeon.LastRunAt) >= delaySec
+		return (now - Session.Dungeon.LastRunAt) >= delaySec
 	end
 	local intervalSec = math.max(30, (tonumber(cfg.IntervalMinutes) or 5) * 60)
-	local now = os.clock()
 	if Session.Dungeon.LastRunAt == 0 then
 		-- Start first dungeon rotation after a short 15s warmup
 		return (now - Session.StartedAt) >= 15
@@ -4548,7 +4969,7 @@ local function runDungeon(snap, isActiveFn)
 		task.wait(0.25)
 	end
 
-	-- Set best 4-unit team FIRST (server requires a team before DungeonParty.Open!)
+	-- Set best 4/5-unit team FIRST (server requires a team before DungeonParty.Open!)
 	Session.CurrentState = "Dungeon"
 	Session.Detail = string.format("Setting dungeon team (%d units)", #teamIds)
 	GameBridge.Invoke("DungeonParty", "SetTeam", teamIds)
@@ -4556,27 +4977,55 @@ local function runDungeon(snap, isActiveFn)
 
 	local rotation = getDungeonRotation()
 	local chosenDungeon = nil
+	local chosenIdx = 1
+	local chosenTargetRuns = 1
 
 	-- Try opening the current dungeon in rotation; if locked/unavailable, advance to the next one
 	for _ = 1, #rotation do
 		local idx = ((Session.Dungeon.RotationIndex - 1) % #rotation) + 1
-		local rawName = rotation[idx]
-		local name = resolveDungeonPartyName(rawName)
-		Session.Dungeon.RotationIndex = (idx % #rotation) + 1
+		local rawEntry = rotation[idx]
+		local targetRuns = getDungeonRunCount(rawEntry)
+		if (Session.Dungeon.RotationRunsDone or 0) >= targetRuns then
+			Session.Dungeon.RotationRunsDone = 0
+		end
+		local name = resolveDungeonPartyName(rawEntry)
 
 		Session.CurrentState = "Dungeon"
-		Session.Detail = string.format("Opening %s...", name)
+		Session.Detail = string.format("Opening %s (%d/%d)...", name, (Session.Dungeon.RotationRunsDone or 0) + 1, targetRuns)
 		local okOpen, resOpen = GameBridge.Invoke("DungeonParty", "Open", name)
 		if okOpen and type(resOpen) == "table" and resOpen.Success then
 			chosenDungeon = name
+			chosenIdx = idx
+			chosenTargetRuns = targetRuns
 			break
 		end
+		-- Unavailable/closed -> move to next rotation entry cleanly
+		Session.Dungeon.RotationIndex = (idx % #rotation) + 1
+		Session.Dungeon.RotationRunsDone = 0
+		Session.Dungeon.InBurst = false
 		task.wait(1.1)
 	end
 
 	if not chosenDungeon then
 		Session.Dungeon.LastRunAt = os.clock()
+		Session.Dungeon.InBurst = false
+		saveDungeonRotationState()
 		return false
+	end
+
+	-- Compute post-run rotation/burst state BEFORE teleporting into the Dungeon/Raid place
+	local beforeStartIdx = chosenIdx
+	local beforeStartRunsDone = Session.Dungeon.RotationRunsDone or 0
+	local beforeStartInBurst = Session.Dungeon.InBurst == true
+	local nextRunsDone = beforeStartRunsDone + 1
+	if nextRunsDone < chosenTargetRuns then
+		Session.Dungeon.RotationIndex = chosenIdx
+		Session.Dungeon.RotationRunsDone = nextRunsDone
+		Session.Dungeon.InBurst = true
+	else
+		Session.Dungeon.RotationIndex = (chosenIdx % #rotation) + 1
+		Session.Dungeon.RotationRunsDone = 0
+		Session.Dungeon.InBurst = false
 	end
 
 	Session.Dungeon.CurrentName = chosenDungeon
@@ -4588,13 +5037,17 @@ local function runDungeon(snap, isActiveFn)
 	syncPotions({ DungeonGems = true, DungeonDrops = true, DungeonSpeed = true, Cash = (snap.PlacedCount > 0) })
 	task.wait(0.4)
 
-	Session.Detail = string.format("[%s] Starting...", chosenDungeon)
-	-- Persist next rotation index & timestamp BEFORE teleporting into the Dungeon place
+	Session.Detail = string.format("[%s] Starting (%d/%d)...", chosenDungeon, nextRunsDone, chosenTargetRuns)
+	-- Persist next rotation index, burst counter & timestamp BEFORE teleporting into the Dungeon/Raid place
 	saveDungeonRotationState()
 	local okStart, resStart = GameBridge.Invoke("DungeonParty", "Start")
 	if not okStart or (type(resStart) == "table" and resStart.Success == false) then
 		GameBridge.Fire("DungeonParty", "Leave")
+		Session.Dungeon.RotationIndex = beforeStartIdx
+		Session.Dungeon.RotationRunsDone = beforeStartRunsDone
+		Session.Dungeon.InBurst = beforeStartInBurst
 		Session.Dungeon.LastRunAt = os.clock()
+		saveDungeonRotationState()
 		syncPotions({ Speed = true, Cash = (snap.PlacedCount > 0), Luck = true, Mutation = true })
 		return false
 	end
@@ -5439,14 +5892,24 @@ function StatusHud.Refresh(snap)
 
 	-- Dungeon countdown & Potions/Gifts summary
 	local rot = getDungeonRotation()
-	local nextRaw = rot[((Session.Dungeon.RotationIndex - 1) % #rot) + 1] or "Valley Of The End"
+	local nextIdx = ((Session.Dungeon.RotationIndex - 1) % #rot) + 1
+	local nextRaw = rot[nextIdx] or "Valley Of The End"
 	local nextName = resolveDungeonPartyName(nextRaw)
-	R.DungeonNext.Text = "Next : " .. nextName
+	local targetRuns = getDungeonRunCount(nextRaw)
+	if targetRuns > 1 then
+		local runNum = math.min(targetRuns, (Session.Dungeon.RotationRunsDone or 0) + 1)
+		R.DungeonNext.Text = string.format("Next : %s (%d/%d)", nextName, runNum, targetRuns)
+	else
+		R.DungeonNext.Text = "Next : " .. nextName
+	end
 	local minDungeonSpeed = tonumber(Config.AutoDungeon.MinSpeed) or 0
 	if game.PlaceId ~= 133151378618377 then
 		R.DungeonTimer.Text = "IN DUNGEON"
 	elseif minDungeonSpeed > 0 and snap.Speed < minDungeonSpeed then
 		R.DungeonTimer.Text = "Need : " .. formatNum(minDungeonSpeed) .. " Spd"
+	elseif Session.Dungeon.InBurst then
+		local left = math.max(0, 5 - math.min(os.clock() - Session.StartedAt, os.clock() - Session.Dungeon.LastRunAt))
+		R.DungeonTimer.Text = "Burst : " .. formatDuration(left):sub(4)
 	elseif Session.Dungeon.LastRunAt == 0 then
 		local left = math.max(0, 15 - (os.clock() - Session.StartedAt))
 		R.DungeonTimer.Text = "Starts : " .. formatDuration(left):sub(4)
@@ -5581,7 +6044,7 @@ local function start()
 					local snap = GameBridge.GetSnapshot()
 					saveDungeonRotationState()
 
-					local wantReplay = cfg.Mode == "DungeonOnly"
+					local wantReplay = (cfg.Mode == "DungeonOnly") and (#getDungeonRotation() <= 1)
 					local exitAtFloor = tonumber(cfg.ExitAtFloor) or 0
 					local shouldExitNow = (not wantReplay) and (
 						exitingDungeon
@@ -5703,6 +6166,8 @@ local function start()
 					runAutoBuyGoldenSeal(isDungeonActive)
 					runAutoSummon(isDungeonActive)
 					runAutoCraft(snap, isDungeonActive)
+					runAutoSummonShenron()
+					runAutoSummonKrampus()
 
 					local df = workspace:FindFirstChild("DungeonFighters")
 					local enemyCount = (df and df:FindFirstChild("Enemies")) and #df.Enemies:GetChildren() or 0
@@ -5825,6 +6290,10 @@ local function start()
 				-- 4.45 Auto Craft Machine until owning Luffy Sun God (Gear 6)
 				runAutoCraft(snap, isActive)
 
+				-- 4.46 Auto Summon Shenran (7 Dragon Bolls) & Krampus (6 Body Parts)
+				runAutoSummonShenron()
+				runAutoSummonKrampus()
+
 				-- 4.5 Auto Open Owned Christmas Gifts
 				runChristmasOpenGifts()
 
@@ -5838,7 +6307,12 @@ local function start()
 					})
 				end
 
-				-- 4.7 Auto Dungeon (Hybrid every 5 min or DungeonOnly)
+				-- 4.7 Prioritize Map Dragon Bolls (#1 & #2) before entering dungeon or farming
+				if runDragonBallFarm(isActive) then
+					return
+				end
+
+				-- 4.8 Auto Dungeon (Hybrid every 5 min, Burst consecutive runs, or DungeonOnly)
 				if runDungeon(snap, isActive) then
 					return
 				end
