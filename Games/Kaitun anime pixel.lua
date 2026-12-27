@@ -721,9 +721,9 @@
 		},
 		AutoTrade = {
 			enabled = false,
-			-- "sender" = alt sends items to targetUsername | "receiver" = main publishes server JobId & auto-accepts trades
-			role = "sender",
-			-- Exact Roblox Username of the main/receiver account (case-insensitive)
+			-- "auto" (default) = single config: if LocalPlayer.Name == targetUsername -> receiver, otherwise -> sender
+			role = "auto",
+			-- Exact Roblox Username of the receiver (main) account (case-insensitive)
 			targetUsername = "",
 			-- Optional whitelist of alt usernames for receiver (empty = accept any sender)
 			allowedSenders = {},
@@ -6264,9 +6264,22 @@
 		end
 
 		local now = os.clock()
-		local role = string.lower(tostring(cfg.role or "sender"))
+		local targetNorm = AutoTrade.normName(cfg.targetUsername)
+		local selfNorm = AutoTrade.normName(LocalPlayer.Name)
+		local rawRole = string.lower(tostring(cfg.role or "auto"))
+		local isReceiver: boolean
+		if rawRole == "receiver" then
+			isReceiver = true
+		elseif rawRole == "sender" then
+			isReceiver = false
+		else
+			if targetNorm == "" then
+				return false
+			end
+			isReceiver = (selfNorm ~= "" and selfNorm == targetNorm)
+		end
 
-		if role == "receiver" then
+		if isReceiver then
 			local beaconInt = math.max(15, tonumber(cfg.beaconInterval) or 45)
 			if now - AutoTrade.lastBeaconAt >= beaconInt then
 				AutoTrade.publishBeacon()
@@ -6301,8 +6314,7 @@
 		end
 
 		-- Sender role
-		local targetNorm = AutoTrade.normName(cfg.targetUsername)
-		if targetNorm == "" or targetNorm == AutoTrade.normName(LocalPlayer.Name) then
+		if targetNorm == "" or targetNorm == selfNorm then
 			return false
 		end
 
